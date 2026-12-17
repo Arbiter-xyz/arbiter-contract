@@ -36,6 +36,11 @@ cannot reduce a worker's stake in another token. Removing an asset from
 the allowlist blocks new submissions, deposits, charges, and stakes, but
 does not block resolution, refunds, or withdrawals of existing balances.
 
+> **Not yet implemented:** `submit_basket()` (and the basket-question
+> behaviour described above) is not live in the contract yet. The
+> description here is the intended design spec; implementation is tracked
+> in issue #336. Remove this caveat once #336 ships.
+
 For migration, the target must independently allowlist every token of the
 questions being moved. `migrate_pending()` reads the source question's
 stored token, and the target only imports it after its allowlist check and
