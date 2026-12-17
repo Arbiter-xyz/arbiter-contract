@@ -36,6 +36,21 @@ cannot reduce a worker's stake in another token. Removing an asset from
 the allowlist blocks new submissions, deposits, charges, and stakes, but
 does not block resolution, refunds, or withdrawals of existing balances.
 
+For single-asset questions, the per-question guarantee holds: settlement
+calls `settle_asset()` once, and `slash()` only ever touches that
+question's token's stake. For basket questions, the guarantee is per leg,
+not per question: the settlement orchestrator calls `settle_asset()` once
+per leg, passing the same shared `losing_workers` list to every leg, and
+each leg's `distribute_slashes()` → `slash()` is scoped to that leg's own
+token. A worker who is a loser on multiple legs and has staked in multiple
+of those legs' tokens will therefore be slashed independently in each
+overlapping token, all under the same `question_id`. The slash cap applies
+per leg (per token), not once per question, so a worker's total slash
+exposure for one basket question is the sum across however many legs'
+tokens they have staked in — up to 8 legs, i.e. up to 40% total versus 5%
+for a single-asset question. This is intentional basket-specific behavior,
+not a violation of the single-asset invariant.
+
 For migration, the target must independently allowlist every token of the
 questions being moved. `migrate_pending()` reads the source question's
 stored token, and the target only imports it after its allowlist check and
