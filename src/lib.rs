@@ -1270,10 +1270,11 @@ impl OracleEscrow {
     /// One-time setup, run atomically as part of deployment. Because the
     /// arguments are supplied to the deploy call itself, no separate
     /// `initialize()` transaction exists for a third party to front-run.
-    /// `timeout_ledgers` fixes how long a question may sit Pending before
-    /// `refund_timeout` becomes callable by anyone. It is immutable after
-    /// deployment so payers can rely on the number quoted to them at
-    /// question-submission time.
+    /// `timeout_ledgers` sets the initial default for how long a question may
+    /// sit Pending before `refund_timeout` becomes callable by anyone. The
+    /// admin can change this default at any time with `set_timeout_ledgers()`;
+    /// each question's timeout is snapshotted at open and never changes, so
+    /// payers can rely on the number quoted to them at submission time.
     pub fn __constructor(
         env: Env,
         admin: Address,
@@ -1576,6 +1577,9 @@ impl OracleEscrow {
             env.storage()
                 .instance()
                 .remove(&AssetKey::AllowedToken(token.clone()));
+            env.storage()
+                .instance()
+                .remove(&AssetKey::TokenDecimals(token.clone()));
             let count: u32 = env
                 .storage()
                 .instance()
