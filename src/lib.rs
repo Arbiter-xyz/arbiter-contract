@@ -5953,3 +5953,11 @@ mod test_bonded_challenger;
 mod test_rpc_chaos;
 #[cfg(test)]
 mod test_commit_reveal;
+#[cfg(test)]
+mod test_prop_pending_index;
+#[cfg(test)]
+mod test_prop_leaderboard;
+#[cfg(test)]
+mod test_prop_multi_asset_conservation;
+#[cfg(test)]
+mod test_prop_stake_tranches;
