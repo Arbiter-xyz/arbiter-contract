@@ -5953,3 +5953,5 @@ mod test_bonded_challenger;
 mod test_rpc_chaos;
 #[cfg(test)]
 mod test_commit_reveal;
+#[cfg(test)]
+mod test_footprint;
