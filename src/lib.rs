@@ -1265,6 +1265,11 @@ pub struct MigrationSourceChanged {
 #[contract]
 pub struct OracleEscrow;
 
+mod refunds;
+mod withdrawals;
+mod owed_collateral;
+mod migration;
+
 #[contractimpl]
 impl OracleEscrow {
     /// One-time setup, run atomically as part of deployment. Because the
