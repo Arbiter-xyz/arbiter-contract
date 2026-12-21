@@ -1871,3 +1871,28 @@ fn charge_asset_while_paused_fails() {
     );
     assert_eq!(tc.balance(&f.payer), before);
 }
+
+// #639: resolve() requires the resolver's auth when one is set (the admin's
+// is not used), and the admin's auth when none is set. Checked via
+// env.auths(), not just mock_all_auths().
+#[test]
+fn resolve_requires_resolver_auth_if_set_else_admin_auth() {
+    let f = setup();
+    let c = client(&f);
+    let hash = BytesN::from_array(&f.env, &[0u8; 32]);
+
+    // No resolver: admin's auth is required.
+    c.submit(&f.payer, &1, &AMOUNT);
+    let w1 = Address::generate(&f.env);
+    c.resolve(&1, &Vec::from_array(&f.env, [w1.clone()]), &Vec::new(&f.env), &hash);
+    assert!(f.env.auths().iter().any(|(a, _)| *a == f.admin));
+
+    // Resolver set: only the resolver's auth is required.
+    let resolver = Address::generate(&f.env);
+    c.set_resolver(&Some(resolver.clone()));
+    c.submit(&f.payer, &2, &AMOUNT);
+    c.resolve(&2, &Vec::from_array(&f.env, [w1]), &Vec::new(&f.env), &hash);
+    let auths = f.env.auths();
+    assert!(auths.iter().any(|(a, _)| *a == resolver));
+    assert!(!auths.iter().any(|(a, _)| *a == f.admin));
+}
