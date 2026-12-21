@@ -105,6 +105,8 @@ keep-alive path, or could it archive with no caller ever touching it again?
 | `PendingResolution` | Written when a question enters resolution; read by the finalize path. | Fine as-is: read on the path that finalizes it. |
 | `EscalatedQuestion` | Written on escalation; read by the escalation-resolution path. | Fine as-is: read on the path that resolves it. |
 | `QuestionTemplate` | Written by the template-authoring call; read when a question is created from it. | Fine as-is: read on the create path, and auto-restore covers a cold read. |
+| `QuestionSchemaHash` | Written by `submit_with_schema_hash()` with the same TTL as its question (`extend_question_ttl()`); re-extended by `touch_question()`; removed by `reopen_question()`. | Fine: lives at least as long as the question it describes. |
+| `CategoryCount` | Written through `set_persistent()` on every categorised submit, so each new question in the category re-extends it. | Fine: a category nobody submits to again is a stale counter, and auto-restore covers a cold read. |
 
 Conclusion: there is no fund-safety gap, but three of these keys have no
 keep-alive path: `PasskeyPubkey`, `KycAttestation` and `StakeSnapshot`. None
