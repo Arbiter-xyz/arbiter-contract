@@ -1262,6 +1262,24 @@ pub struct MigrationSourceChanged {
     pub source: Option<Address>,
 }
 
+/// #654 `established_answer_count_changed` data: old, new. Emitted by
+/// set_established_answer_count() when the threshold actually changes.
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EstablishedAnswerCountChanged {
+    pub old: u32,
+    pub new: u32,
+}
+
+/// #654 `lending_authority_changed` data: old (None if never set), new.
+/// Emitted by set_lending_authority() when the authority actually changes.
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LendingAuthorityChanged {
+    pub old: Option<Address>,
+    pub new: Address,
+}
+
 #[contract]
 pub struct OracleEscrow;
 
@@ -1911,12 +1929,17 @@ impl OracleEscrow {
     /// (get_resolved_count()) a worker needs before resolve_by_consensus()
     /// treats them as established and slashes a lone dissent. Mirrors the
     /// backend reputation gate's answer-count threshold.
+    /// Emits EstablishedAnswerCountChanged { old, new } unless unchanged (#654).
     pub fn set_established_answer_count(env: Env, count: u32) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
+        let old = Self::get_established_answer_count(env.clone());
         env.storage()
             .instance()
             .set(&DataKey::EstablishedAnswerCount, &count);
         Self::bump_instance(&env);
+        if old != count {
+            EstablishedAnswerCountChanged { old, new: count }.publish(&env);
+        }
         Ok(())
     }
 
@@ -2843,9 +2866,16 @@ impl OracleEscrow {
     /// contract address, storage and token balance never move, so there is
     /// no second contract that could also claim a question. The delay is the
     /// exit window: see UPGRADE_DELAY_LEDGERS. Proposing again replaces the
-    /// pending upgrade and restarts the delay.
+    /// pending upgrade and restarts the delay; the replaced proposal is
+    /// announced with UpgradeCancelled before the new UpgradeProposed (#654).
     pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
+        if let Ok(previous) = Self::pending_upgrade(&env) {
+            UpgradeCancelled {
+                wasm_hash: previous.wasm_hash,
+            }
+            .publish(&env);
+        }
         let executable_at = env.ledger().sequence().saturating_add(UPGRADE_DELAY_LEDGERS);
         let upgrade = PendingUpgrade {
             wasm_hash: new_wasm_hash.clone(),
@@ -4337,12 +4367,21 @@ impl OracleEscrow {
     /// Admin-only. Registers the one address allowed to call
     /// lock_owed()/release_owed() — e.g. a separate lending-protocol
     /// contract. Overwrites any previous registration.
+    /// Emits LendingAuthorityChanged { old, new } unless unchanged (#654).
     pub fn set_lending_authority(env: Env, authority: Address) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
+        let old: Option<Address> = env.storage().instance().get(&DataKey::LendingAuthority);
         env.storage()
             .instance()
             .set(&DataKey::LendingAuthority, &authority);
         Self::bump_instance(&env);
+        if old.as_ref() != Some(&authority) {
+            LendingAuthorityChanged {
+                old,
+                new: authority,
+            }
+            .publish(&env);
+        }
         Ok(())
     }
 
