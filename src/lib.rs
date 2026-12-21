@@ -87,9 +87,9 @@ pub const MAX_TIMEOUT_LEDGERS: u32 = 120_960;
 /// Upper bound on the challenge window resolve_challengeable() opens, 7 days
 /// at a 5s close time. Unstaking is locked for MAX_TIMEOUT_LEDGERS plus this
 /// (see MIN_UNBONDING_LEDGERS), so a loser cannot outwait the slash that
-/// finalize_resolve() applies after the window. Enforcing the bound on
-/// resolve_challengeable() is tracked separately; the unbonding guarantee
-/// holds only for windows at or below it.
+/// finalize_resolve() applies after the window. resolve_challengeable()
+/// rejects any window of 0 or above this bound with InvalidTimeout, so the
+/// unbonding guarantee holds for every pending resolution.
 pub const MAX_DISPUTE_WINDOW_LEDGERS: u32 = 7 * DAY_LEDGERS;
 
 /// Largest `workers.len() + losing_workers.len()` resolve() accepts. Derived
@@ -3424,6 +3424,84 @@ impl OracleEscrow {
         };
     }
 
+    /// settled + warming + unbonding, overflow-checked.
+    fn stake_info_total(info: &StakeInfo) -> Result<i128, ContractError> {
+        info.settled
+            .checked_add(info.warming)
+            .and_then(|s| s.checked_add(info.unbonding))
+            .ok_or(ContractError::ArithmeticOverflow)
+    }
+
+    /// #635: rejects a migrated StakeInfo whose buckets are negative or whose
+    /// `warming` does not equal the sum of its tranches.
+    fn validate_stake_info(info: &StakeInfo) -> Result<(), ContractError> {
+        if info.settled < 0 || info.warming < 0 || info.unbonding < 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        let mut tranche_sum: i128 = 0;
+        if let Some(tranches) = info.warming_tranches.clone() {
+            for t in tranches.iter() {
+                if t.amount <= 0 {
+                    return Err(ContractError::InvalidAmount);
+                }
+                tranche_sum = tranche_sum
+                    .checked_add(t.amount)
+                    .ok_or(ContractError::ArithmeticOverflow)?;
+            }
+        }
+        if tranche_sum != info.warming {
+            return Err(ContractError::InvalidAmount);
+        }
+        Ok(())
+    }
+
+    /// #635: merges a migrated StakeInfo into the target's. Warming tranches
+    /// keep their original `since` and are inserted in ledger order so the
+    /// list stays oldest-first; unbonding keeps the later release ledger so
+    /// neither side's stake becomes claimable early.
+    fn merge_stake_info(
+        env: &Env,
+        info: &mut StakeInfo,
+        incoming: &StakeInfo,
+    ) -> Result<(), ContractError> {
+        info.settled = info
+            .settled
+            .checked_add(incoming.settled)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+        if let Some(new_tranches) = incoming.warming_tranches.clone() {
+            let mut tranches = info
+                .warming_tranches
+                .clone()
+                .unwrap_or_else(|| Vec::new(env));
+            for t in new_tranches.iter() {
+                let mut idx = tranches.len();
+                while idx > 0 && tranches.get(idx - 1).unwrap().since > t.since {
+                    idx -= 1;
+                }
+                tranches.insert(idx, t);
+            }
+            info.warming = info
+                .warming
+                .checked_add(incoming.warming)
+                .ok_or(ContractError::ArithmeticOverflow)?;
+            info.warming_tranches = if tranches.is_empty() {
+                None
+            } else {
+                Some(tranches)
+            };
+        }
+        if incoming.unbonding > 0 {
+            info.unbonding = info
+                .unbonding
+                .checked_add(incoming.unbonding)
+                .ok_or(ContractError::ArithmeticOverflow)?;
+            info.unbonding_release_at = info
+                .unbonding_release_at
+                .max(incoming.unbonding_release_at);
+        }
+        Ok(())
+    }
+
     /// Credits a new top-up to the warming bucket on its own clock.
     fn add_warming(env: &Env, info: &mut StakeInfo, amount: i128) -> Result<(), ContractError> {
         info.warming = info
@@ -5025,14 +5103,16 @@ impl OracleEscrow {
                 let owed_key = Self::owed_key(&env, &token, &address)?;
                 let balance_key = Self::balance_key(&env, &token, &address)?;
 
-                let stake_info: StakeInfo = env
+                let mut stake_info: StakeInfo = env
                     .storage()
                     .persistent()
                     .get(&stake_key)
                     .unwrap_or_default();
-                let stake_amount = stake_info.settled
-                    + stake_info.warming
-                    + stake_info.unbonding;
+                // #635: roll matured tranches into settled first, then hand
+                // the target every bucket separately so warming stake keeps
+                // its remaining warmup and unbonding stake its release ledger.
+                Self::mature_warming(&env, &mut stake_info);
+                let stake_amount = Self::stake_info_total(&stake_info)?;
 
                 let owed_amount: i128 = env
                     .storage()
@@ -5085,7 +5165,7 @@ impl OracleEscrow {
                         &this,
                         &token,
                         &address,
-                        &stake_amount,
+                        &stake_info,
                         &owed_amount,
                         &balance_amount,
                     );
@@ -5116,8 +5196,11 @@ impl OracleEscrow {
     /// token or an independently admin-allowlisted asset — the same per-token
     /// requirement migrate_pending()/import_question() impose — so the target
     /// must allowlist every asset whose balances are being moved. For each
-    /// address it credits the given Stake (as settled stake, no warmup),
-    /// Owed, and Balance amounts in that token's scoped storage (the default
+    /// address it merges the given StakeInfo bucket by bucket (#635: settled
+    /// stays settled, warming tranches keep their original `since` ledger so
+    /// they still need the remaining warmup, and unbonding stake keeps the
+    /// later of the two release ledgers), and credits the Owed and Balance
+    /// amounts in that token's scoped storage (the default
     /// token keeps its original DataKey::* slots), then pulls the
     /// corresponding token transfer from the source. Any failure reverts the
     /// whole import.
@@ -5127,7 +5210,7 @@ impl OracleEscrow {
         source: Address,
         token: Address,
         address: Address,
-        stake_amount: i128,
+        stake: StakeInfo,
         owed_amount: i128,
         balance_amount: i128,
     ) -> Result<(), ContractError> {
@@ -5140,9 +5223,11 @@ impl OracleEscrow {
             return Err(ContractError::MigrationNotAuthorized);
         }
         source.require_auth();
-        if stake_amount < 0 || owed_amount < 0 || balance_amount < 0 {
+        if owed_amount < 0 || balance_amount < 0 {
             return Err(ContractError::InvalidAmount);
         }
+        Self::validate_stake_info(&stake)?;
+        let stake_amount = Self::stake_info_total(&stake)?;
         // #352: previously this hard-rejected every token except the target's
         // own default, so a non-default-asset balance could never be migrated
         // without reverting. Requiring it to be the default OR admin-allowlisted
@@ -5164,7 +5249,9 @@ impl OracleEscrow {
             );
         }
 
-        // Credit stake (as settled — no warmup reset on migrated stake).
+        // Credit stake bucket by bucket (#635) instead of collapsing it all
+        // into settled, which let warming stake skip STAKE_WARMUP_LEDGERS and
+        // revived stake that was already unbonding.
         if stake_amount > 0 {
             let stake_key = Self::stake_key(&env, &token, &address)?;
             let mut info: StakeInfo = env
@@ -5172,10 +5259,8 @@ impl OracleEscrow {
                 .persistent()
                 .get(&stake_key)
                 .unwrap_or_default();
-            info.settled = info
-                .settled
-                .checked_add(stake_amount)
-                .ok_or(ContractError::ArithmeticOverflow)?;
+            Self::merge_stake_info(&env, &mut info, &stake)?;
+            Self::mature_warming(&env, &mut info);
             Self::set_persistent(&env, &stake_key, &info);
             Self::track_participant(&env, &address);
         }
@@ -5421,6 +5506,13 @@ impl OracleEscrow {
         dispute_window_ledgers: u32,
     ) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
+
+        // #633: a zero window can never be challenged, and an oversized one
+        // (up to u32::MAX) pushes the deadline past any reachable ledger, so
+        // finalize_resolve() never passes and escrow plus any bond freeze.
+        if dispute_window_ledgers == 0 || dispute_window_ledgers > MAX_DISPUTE_WINDOW_LEDGERS {
+            return Err(ContractError::InvalidTimeout);
+        }
 
         Self::validate_quorum(&env, &workers, &losing_workers)?;
 
