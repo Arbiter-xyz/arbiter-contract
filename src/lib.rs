@@ -1433,6 +1433,8 @@ impl OracleEscrow {
             .checked_add(amount)
             .ok_or(ContractError::ArithmeticOverflow)?;
         Self::set_persistent(&env, &key, &updated);
+        // #634: index non-default-asset payers for migration tooling.
+        Self::track_participant(&env, &payer);
         Self::bump_instance(&env);
         PrepaidBalanceChanged {
             payer,
@@ -2224,6 +2226,8 @@ impl OracleEscrow {
         Self::add_warming(&env, &mut info, amount)?;
         let new_total = info.settled + info.warming;
         Self::set_persistent(&env, &key, &info);
+        // #634: index non-default-asset stakers for migration tooling.
+        Self::track_participant(&env, &worker);
         Self::bump_instance(&env);
         StakeChanged {
             worker,
@@ -3519,12 +3523,9 @@ impl OracleEscrow {
             .checked_add(amount)
             .ok_or(ContractError::ArithmeticOverflow)?;
         Self::set_persistent(env, &key, &updated);
-        // Track in participant index for #48 migration (default-token path only).
-        if let Ok(default_token) = Self::token(env) {
-            if *token == default_token {
-                Self::track_participant(env, worker);
-            }
-        }
+        // Track in participant index for #48 migration, for every asset (#634).
+        // track_participant() is idempotent, so multi-asset users stay unique.
+        Self::track_participant(env, worker);
         Ok(())
     }
 
@@ -4618,6 +4619,18 @@ impl OracleEscrow {
         env.crypto()
             .ed25519_verify(&attestor_pubkey, &message, &signature);
 
+        // #637: attestations are monotonic. Replaying an older (still
+        // unexpired) signed claim must not shorten a newer attestation.
+        let existing: Option<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::KycAttestation(subject.clone()));
+        if let Some(existing) = existing {
+            if expiry_ledger <= existing {
+                return Err(ContractError::InvalidKycExpiry);
+            }
+        }
+
         Self::set_persistent(&env, &DataKey::KycAttestation(subject.clone()), &expiry_ledger);
         Self::bump_instance(&env);
         KycAttested {
@@ -5626,16 +5639,19 @@ impl OracleEscrow {
                 return Err(ContractError::NoWorkers);
             }
             let question_token = Self::question_token(&env, question_id)?;
+            // #638 (checks-effects-interactions): make the question terminal
+            // and drop PendingResolution before any external token transfer,
+            // so a re-entrant token cannot re-settle this id.
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PendingResolution(question_id));
+            Self::settle_question(&env, question_id, &key, &mut question, Status::Refunded);
             token::Client::new(&env, &question_token).transfer(
                 &env.current_contract_address(),
                 &question.payer,
                 &question.amount,
             );
             Self::settle_disputed_bond(&env, question_id)?;
-            env.storage()
-                .persistent()
-                .remove(&DataKey::PendingResolution(question_id));
-            Self::settle_question(&env, question_id, &key, &mut question, Status::Refunded);
             QuestionRefunded {
                 question_id,
                 payer: question.payer,
@@ -5712,58 +5728,16 @@ impl OracleEscrow {
             Self::record_resolved_credit(&env, &worker);
         }
 
-        Self::settle_disputed_bond(&env, question_id)?;
-
-        if platform_take > 0 {
-            let public_goods_bps: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::PublicGoodsBps)
-                .unwrap_or(0);
-            let maybe_pg_addr: Option<Address> = env
-                .storage()
-                .instance()
-                .get(&DataKey::PublicGoodsAddress);
-            if public_goods_bps > 0 {
-                if let Some(pg_addr) = maybe_pg_addr {
-                    let public_goods_share =
-                        Self::mul_bps(platform_take, public_goods_bps as i128);
-                    let platform_remainder = platform_take - public_goods_share;
-                    if public_goods_share > 0 {
-                        token_client.transfer(
-                            &env.current_contract_address(),
-                            &pg_addr,
-                            &public_goods_share,
-                        );
-                    }
-                    if platform_remainder > 0 {
-                        token_client.transfer(
-                            &env.current_contract_address(),
-                            &platform,
-                            &platform_remainder,
-                        );
-                    }
-                } else {
-                    token_client.transfer(
-                        &env.current_contract_address(),
-                        &platform,
-                        &platform_take,
-                    );
-                }
-            } else {
-                token_client.transfer(
-                    &env.current_contract_address(),
-                    &platform,
-                    &platform_take,
-                );
-            }
-        }
-
+        // #638 (checks-effects-interactions): settle state before any
+        // external transfer (bond return, platform / public-goods routing).
         env.storage()
             .persistent()
             .remove(&DataKey::PendingResolution(question_id));
-
         Self::settle_question(&env, question_id, &key, &mut question, Status::Resolved);
+
+        Self::settle_disputed_bond(&env, question_id)?;
+        // Shared helper so fee routing matches resolve()/finalize_resolve().
+        Self::route_platform_take(&env, &token_client, &platform, platform_take);
         QuestionResolved {
             question_id,
             worker_count: workers.len(),
@@ -5929,6 +5903,8 @@ mod test_worker_diversity;
 mod test_dispute_finality;
 #[cfg(test)]
 mod test_median_consensus;
+#[cfg(test)]
+mod test_batch_regressions;
 #[cfg(test)]
 mod test_quorum_bounds;
 #[cfg(test)]
