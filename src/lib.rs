@@ -1262,6 +1262,19 @@ pub struct MigrationSourceChanged {
     pub source: Option<Address>,
 }
 
+/// #648/#558: emitted once by `__constructor` with the full initial
+/// configuration, so an indexer can start from a known state without
+/// reading instance storage.
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContractInitialized {
+    pub admin: Address,
+    pub token: Address,
+    pub platform: Address,
+    pub timeout_ledgers: u32,
+    pub decimals: u32,
+}
+
 #[contract]
 pub struct OracleEscrow;
 
@@ -1292,12 +1305,20 @@ impl OracleEscrow {
         let decimals = token::Client::new(&env, &token).decimals();
         env.storage()
             .instance()
-            .set(&AssetKey::TokenDecimals(token), &decimals);
+            .set(&AssetKey::TokenDecimals(token.clone()), &decimals);
         env.storage().instance().set(&DataKey::Platform, &platform);
         env.storage()
             .instance()
             .set(&DataKey::TimeoutLedgers, &timeout_ledgers);
         Self::bump_instance(&env);
+        ContractInitialized {
+            admin,
+            token,
+            platform,
+            timeout_ledgers,
+            decimals,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -2923,6 +2944,15 @@ impl OracleEscrow {
     /// position of any id that doesn't exist rather than failing the whole
     /// call. No maximum length is enforced here; simulation resource limits
     /// bound it in practice.
+    /// #650: the schema-hash commitment stored by `submit_with_schema_hash()`
+    /// (or carried over by `import_question()`), or `None` if the question
+    /// was opened without one.
+    pub fn get_question_schema_hash(env: Env, question_id: u64) -> Option<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::QuestionSchemaHash(question_id))
+    }
+
     pub fn get_questions(env: Env, question_ids: Vec<u64>) -> Vec<Option<Question>> {
         let mut out = Vec::new(&env);
         for question_id in question_ids.iter() {
@@ -2931,11 +2961,10 @@ impl OracleEscrow {
         out
     }
 
-    // NOTE: DataKey::CategoryCount is declared but nothing increments it
-    // anywhere in this contract yet — submit()/resolve() don't bump it per
-    // category. This getter is correct (reads the real key, 0 if absent)
-    // but will return 0 for every category until a writer is added
-    // alongside it. Tracked as open work (Arbiter-xyz/arbiter-contract#177).
+    /// Number of questions opened via `submit_with_category()` with this
+    /// `category` (incremented in `open_question()`). It is a cumulative
+    /// counter: settling, refunding or migrating a question never
+    /// decrements it. Returns 0 for a category never used.
     pub fn get_category_count(env: Env, category: Symbol) -> u32 {
         env.storage()
             .persistent()
@@ -3174,6 +3203,13 @@ impl OracleEscrow {
             let payer = question.payer.clone();
             let created_at = question.created_at;
             let timeout_ledgers = question.timeout_ledgers;
+            // #652: carry the schema-hash commitment to the target and drop
+            // the source copy now that the question is Migrated here.
+            let hash_key = DataKey::QuestionSchemaHash(question_id);
+            let schema_hash: Option<BytesN<32>> = env.storage().persistent().get(&hash_key);
+            if schema_hash.is_some() {
+                env.storage().persistent().remove(&hash_key);
+            }
             Self::settle_question(&env, question_id, &key, &mut question, Status::Migrated);
 
             // The target pulls the funds (rather than us pushing them) so the
@@ -3199,6 +3235,7 @@ impl OracleEscrow {
                 &amount,
                 &created_at,
                 &timeout_ledgers,
+                &schema_hash,
             );
 
             total = total
@@ -3231,6 +3268,7 @@ impl OracleEscrow {
         amount: i128,
         created_at: u32,
         timeout_ledgers: u32,
+        schema_hash: Option<BytesN<32>>,
     ) -> Result<(), ContractError> {
         let allowed: Address = env
             .storage()
@@ -3281,7 +3319,13 @@ impl OracleEscrow {
                 timeout_ledgers,
                 token,
             },
-        )
+        )?;
+        if let Some(hash) = schema_hash {
+            env.storage()
+                .persistent()
+                .set(&DataKey::QuestionSchemaHash(question_id), &hash);
+        }
+        Ok(())
     }
 
     /// Shared slash-and-redistribute step of every settlement path
@@ -5953,3 +5997,5 @@ mod test_bonded_challenger;
 mod test_rpc_chaos;
 #[cfg(test)]
 mod test_commit_reveal;
+#[cfg(test)]
+mod test_batch_samson_648;
