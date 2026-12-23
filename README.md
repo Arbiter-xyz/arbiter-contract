@@ -536,3 +536,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-624 -->
 - #624: main does not parse: open_question() has a truncated duplicate header at lib.rs:1674-1689
+
+<!-- handsoff-issue-625 -->
+- #625: ContractError: code 406 used twice, dead #125 variants back (regression of #483)
