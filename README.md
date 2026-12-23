@@ -533,3 +533,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-429 -->
 - #429: Make preview_resolve() round slash redistribution per loser like resolve()
+
+<!-- handsoff-issue-632 -->
+- #632: reopen_question() and import_question() bypass the pending-upgrade timeout clamp
