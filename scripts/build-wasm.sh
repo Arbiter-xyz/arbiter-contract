@@ -11,8 +11,9 @@
 # language binding is regenerated in lockstep with the contract.
 #
 # Usage:
-#   ./scripts/build-wasm.sh                 # build wasm + regenerate bindings
-#   ./scripts/build-wasm.sh --wasm-only     # build wasm only
+#   ./scripts/build-wasm.sh                 # build wasm only (bindings opt-in; see below)
+#   ./scripts/build-wasm.sh --with-bindings # build wasm + regenerate bindings
+#   ./scripts/build-wasm.sh --wasm-only     # build wasm only (explicit)
 #   ./scripts/build-wasm.sh --bindings-only # regenerate bindings from existing wasm
 #
 set -euo pipefail
@@ -42,7 +43,8 @@ BUILD_BINDINGS=0
 for arg in "$@"; do
   case "$arg" in
     --wasm-only) BUILD_BINDINGS=0 ;;
-    --bindings-only) BUILD_WASM=0 ;;
+    --with-bindings) BUILD_WASM=1; BUILD_BINDINGS=1 ;;
+    --bindings-only) BUILD_WASM=0; BUILD_BINDINGS=1 ;;
     -h|--help)
       sed -n '2,20p' "${BASH_SOURCE[0]}"
       exit 0

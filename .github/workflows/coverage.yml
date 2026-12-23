@@ -1,0 +1,144 @@
+name: Coverage
+
+# Report-only line coverage for the workspace (root crate + contracts/fee-vesting).
+#
+# Intent: make "this code is never executed" visible on PRs instead of being
+# discovered by review (see #215, #717). There is deliberately NO threshold
+# gate here yet. Once a baseline for src/lib.rs line coverage is known, this
+# workflow should be tightened to fail when src/lib.rs line coverage drops
+# below that baseline.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    name: Line coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_LLVM_COV_VERSION: "0.6.16"
+      LCOV_PATH: lcov.info
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-coverage-
+
+      - name: Install cargo-llvm-cov (pinned)
+        run: |
+          if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
+            cargo install cargo-llvm-cov --version "${CARGO_LLVM_COV_VERSION}" --locked
+          fi
+          cargo llvm-cov --version
+
+      - name: Run coverage
+        run: |
+          cargo llvm-cov --workspace --lcov --output-path "${LCOV_PATH}"
+
+      - name: Summarize coverage
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os
+          import pathlib
+
+          lcov_path = pathlib.Path(os.environ.get("LCOV_PATH", "lcov.info"))
+
+          # Files we always want to show, even if they have no records.
+          required = [
+              "src/lib.rs",
+              "contracts/fee-vesting/src/lib.rs",
+          ]
+
+          records = {}
+          current = None
+
+          if lcov_path.exists():
+              for raw in lcov_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                  line = raw.strip()
+                  if line.startswith("SF:"):
+                      current = line[3:]
+                      records.setdefault(current, {"lf": 0, "lh": 0})
+                  elif line.startswith("LF:") and current is not None:
+                      records[current]["lf"] = int(line[3:] or 0)
+                  elif line.startswith("LH:") and current is not None:
+                      records[current]["lh"] = int(line[3:] or 0)
+                  elif line == "end_of_record":
+                      current = None
+
+          def normalize(path: str) -> str:
+              p = path.replace("\\", "/")
+              for prefix in ("./",):
+                  if p.startswith(prefix):
+                      p = p[len(prefix):]
+              return p
+
+          normalized = {}
+          for path, counts in records.items():
+              normalized[normalize(path)] = counts
+
+          def pct(counts):
+              lf = counts.get("lf", 0)
+              lh = counts.get("lh", 0)
+              if lf == 0:
+                  return "n/a"
+              return f"{100.0 * lh / lf:.2f}%"
+
+          print("## Line coverage")
+          print("")
+          print("Report-only: no threshold is enforced yet.")
+          print("")
+          print("| File | Lines hit | Lines found | Coverage |")
+          print("| --- | ---: | ---: | ---: |")
+
+          shown = set()
+          for path in required:
+              counts = normalized.get(path, {"lf": 0, "lh": 0})
+              shown.add(path)
+              print(f"| `{path}` | {counts.get('lh', 0)} | {counts.get('lf', 0)} | {pct(counts)} |")
+
+          for path in sorted(normalized):
+              if path in shown:
+                  continue
+              counts = normalized[path]
+              print(f"| `{path}` | {counts.get('lh', 0)} | {counts.get('lf', 0)} | {pct(counts)} |")
+
+          total_lf = sum(c.get("lf", 0) for c in normalized.values())
+          total_lh = sum(c.get("lh", 0) for c in normalized.values())
+          total_pct = f"{100.0 * total_lh / total_lf:.2f}%" if total_lf else "n/a"
+          print("")
+          print(f"**Total:** {total_lh} / {total_lf} lines ({total_pct})")
+          PY
+
+      - name: Upload lcov artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: warn
+          retention-days: 14
