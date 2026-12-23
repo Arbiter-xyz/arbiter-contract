@@ -68,3 +68,20 @@ fn only_payer_can_set_their_own_threshold() {
     c.set_top_up_threshold(&f.payer, &42);
     assert_eq!(c.get_top_up_threshold(&f.payer), 42);
 }
+
+// #645: clearing with 0 removes the persistent entry instead of storing 0.
+#[test]
+fn set_top_up_threshold_zero_removes_the_storage_entry() {
+    let f = setup();
+    let c = client(&f);
+    c.set_top_up_threshold(&f.payer, &5);
+    c.set_top_up_threshold(&f.payer, &0);
+    let present = f.env.as_contract(&f.contract_id, || {
+        f.env
+            .storage()
+            .persistent()
+            .has(&DataKey::TopUpThreshold(f.payer.clone()))
+    });
+    assert!(!present);
+    assert_eq!(c.get_top_up_threshold(&f.payer), 0);
+}

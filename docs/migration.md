@@ -63,7 +63,9 @@ each id:
 2. Pre-authorize **exactly one** sub-call: `token.transfer(this, target,
    question.amount)`.
 3. Call `target.import_question(this, token, id, payer, amount,
-   created_at, timeout_ledgers)`. The target checks that the caller is its
+   created_at, timeout_ledgers, schema_hash)`. `schema_hash` is the
+   question's `submit_with_schema_hash()` commitment (or `None`); the
+   target stores it and the source removes its copy (#652). The target checks that the caller is its
    configured migration source (`source.require_auth()` with the source as
    direct invoker) and that the token matches. It checks the id doesn't
    already exist there, **pulls** the amount (which only works because of

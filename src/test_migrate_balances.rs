@@ -36,11 +36,9 @@ fn setup_pair() -> (Env, Address, Address, Address, Address, Address) {
     let admin = Address::generate(&env);
     let platform = Address::generate(&env);
 
-    let src = env.register(OracleEscrow, ());
-    let dst = env.register(OracleEscrow, ());
-
-    OracleEscrowClient::new(&env, &src).initialize(&admin, &token, &platform, &TIMEOUT);
-    OracleEscrowClient::new(&env, &dst).initialize(&admin, &token, &platform, &TIMEOUT);
+    // initialize() was replaced by __constructor; pass its args at register.
+    let src = env.register(OracleEscrow, (&admin, &token, &platform, &TIMEOUT));
+    let dst = env.register(OracleEscrow, (&admin, &token, &platform, &TIMEOUT));
 
     // Authorise the source to push migrations into the destination.
     OracleEscrowClient::new(&env, &dst).set_migration_source(&src);
@@ -344,7 +342,7 @@ fn seed_source(
     env: &Env,
     token: &Address,
     src: &Address,
-) -> (Address, Address, i128, i128, i128) {
+) -> (Address, Address, StakeInfo, i128, i128) {
     let src_c = OracleEscrowClient::new(env, src);
     let sac = token::StellarAssetClient::new(env, token);
 
@@ -363,10 +361,8 @@ fn seed_source(
     sac.mint(&payer2, &500_000);
     src_c.deposit(&payer2, &500_000);
 
-    let stake = {
-        let info = src_c.get_stake_info(&worker);
-        info.settled + info.warming + info.unbonding
-    };
+    // #635: import_balances() takes the worker's StakeInfo bucket by bucket.
+    let stake = src_c.get_stake_info(&worker);
     let owed = src_c.get_owed(&worker);
     let balance = src_c.get_balance(&payer2);
 
@@ -381,12 +377,12 @@ fn import_balances_credits_destination_from_authorised_source() {
     let (worker, payer2, stake, owed, balance) = seed_source(&env, &token, &src);
 
     // import_balances takes one address at a time (post-#352 signature):
-    // (source, token, address, stake_amount, owed_amount, balance_amount).
+    // (source, token, address, stake: StakeInfo, owed_amount, balance_amount).
     // Worker carries stake + owed; payer2 carries only a balance.
     dst_c.import_balances(&src, &token, &worker, &stake, &owed, &0);
-    dst_c.import_balances(&src, &token, &payer2, &0, &0, &balance);
+    dst_c.import_balances(&src, &token, &payer2, &StakeInfo::default(), &0, &balance);
 
-    assert_eq!(dst_c.get_stake(&worker), stake);
+    assert_eq!(dst_c.get_stake(&worker), stake.settled + stake.warming);
     assert_eq!(dst_c.get_owed(&worker), owed);
     assert_eq!(dst_c.get_balance(&payer2), balance);
 }
@@ -399,7 +395,9 @@ fn import_balances_rejects_amount_mismatch() {
     let (worker, _payer2, stake, owed, _balance) = seed_source(&env, &token, &src);
 
     // Claim a larger stake than the source actually holds — must be rejected.
-    let result = dst_c.try_import_balances(&src, &token, &worker, &(stake + 1), &owed, &0);
+    let mut inflated = stake.clone();
+    inflated.settled += 1;
+    let result = dst_c.try_import_balances(&src, &token, &worker, &inflated, &owed, &0);
     assert!(result.is_err(), "import with mismatched stake must fail");
 
     // Nothing was credited on the destination.
@@ -432,14 +430,15 @@ fn import_balances_double_import_does_not_double_credit() {
     let (worker, _payer2, stake, owed, _balance) = seed_source(&env, &token, &src);
 
     dst_c.import_balances(&src, &token, &worker, &stake, &owed, &0);
-    assert_eq!(dst_c.get_stake(&worker), stake);
+    let stake_total = stake.settled + stake.warming;
+    assert_eq!(dst_c.get_stake(&worker), stake_total);
 
     // Re-importing the same entry must not double-credit the destination.
     let result = dst_c.try_import_balances(&src, &token, &worker, &stake, &owed, &0);
     if result.is_ok() {
         assert_eq!(
             dst_c.get_stake(&worker),
-            stake,
+            stake_total,
             "double import must not double-credit stake"
         );
         assert_eq!(
@@ -448,4 +447,50 @@ fn import_balances_double_import_does_not_double_credit() {
             "double import must not double-credit owed"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// #635: migrated stake keeps its warming and unbonding buckets
+// ---------------------------------------------------------------------------
+
+#[test]
+fn migrate_balances_preserves_warming_and_unbonding() {
+    let (env, token, _admin, _platform, src, dst) = setup_pair();
+    let src_c = OracleEscrowClient::new(&env, &src);
+    let dst_c = OracleEscrowClient::new(&env, &dst);
+    let sac = token::StellarAssetClient::new(&env, &token);
+
+    let worker = Address::generate(&env);
+    sac.mint(&worker, &1_500_000);
+
+    // Settled: stake, then let it fully warm up.
+    src_c.stake(&worker, &1_000_000);
+    env.ledger().with_mut(|l| l.sequence_number += STAKE_WARMUP_LEDGERS);
+    // Unbonding: request withdrawal of part of the settled stake.
+    let release_at = src_c.begin_unstake(&worker, &300_000);
+    // Warming: a fresh top-up that has not matured yet.
+    src_c.stake(&worker, &500_000);
+
+    let before = src_c.get_stake_info(&worker);
+    assert_eq!(before.settled, 700_000);
+    assert_eq!(before.warming, 500_000);
+    assert_eq!(before.unbonding, 300_000);
+    let matured_before = src_c.get_matured_stake(&worker);
+
+    let addrs = Vec::from_array(&env, [worker.clone()]);
+    let tokens_vec: Vec<Address> = Vec::new(&env);
+    src_c.migrate_balances(&addrs, &tokens_vec, &dst);
+
+    let after = dst_c.get_stake_info(&worker);
+    assert_eq!(dst_c.get_matured_stake(&worker), matured_before);
+    assert_eq!(after.settled, 700_000);
+    assert_eq!(after.warming, 500_000);
+    assert_eq!(after.unbonding, 300_000);
+    assert_eq!(after.unbonding_release_at, release_at);
+
+    // The warming tranche still needs its remaining warmup on the target.
+    env.ledger().with_mut(|l| l.sequence_number += STAKE_WARMUP_LEDGERS - 1);
+    assert_eq!(dst_c.get_matured_stake(&worker), 700_000);
+    env.ledger().with_mut(|l| l.sequence_number += 1);
+    assert_eq!(dst_c.get_matured_stake(&worker), 1_200_000);
 }

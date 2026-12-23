@@ -1,0 +1,117 @@
+name: Testnet Smoke
+
+on:
+  schedule:
+    # Nightly at 03:17 UTC
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: testnet-smoke
+  cancel-in-progress: false
+
+env:
+  # Pinned testnet deployment. Override via workflow_dispatch input or by
+  # setting the CONTRACT_ID repository variable for a future mainnet deploy.
+  DEFAULT_CONTRACT_ID: CDEZRLCBSRMWT5YLJ5UH3SKLNM5GVTL5TGBWDBMMBEBCFKIG3ZSS5W36
+  STELLAR_CLI_VERSION: '25.1.0'
+  RUST_TOOLCHAIN: '1.88.0'
+
+jobs:
+  smoke:
+    name: Testnet smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Stellar CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C /usr/local/bin
+          stellar --version
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build WASM
+        run: |
+          set -euo pipefail
+          bash scripts/build-wasm.sh
+
+      - name: Run testnet smoke test
+        id: smoke
+        env:
+          CONTRACT_ID: ${{ vars.CONTRACT_ID || env.DEFAULT_CONTRACT_ID }}
+          STELLAR_NETWORK: testnet
+        run: |
+          set -euo pipefail
+          mkdir -p smoke-output
+          node tools/testnet/smoke.mjs 2>&1 | tee smoke-output/smoke.log
+
+      - name: Write job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Testnet smoke test"
+            echo ""
+            echo "- Result: ${{ steps.smoke.outcome }}"
+            echo "- Commit: \`${{ github.sha }}\`"
+            echo "- Contract ID: \`${{ vars.CONTRACT_ID || env.DEFAULT_CONTRACT_ID }}\`"
+            echo ""
+            echo "### Output"
+            echo ""
+            echo '```'
+            if [ -f smoke-output/smoke.log ]; then
+              cat smoke-output/smoke.log
+            else
+              echo "(no output captured)"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update tracking issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="Testnet smoke test failing"
+          BODY=$(cat <<EOF
+          The nightly testnet smoke test failed.
+
+          - Run: ${RUN_URL}
+          - Commit: \`${{ github.sha }}\`
+          - Contract ID: \`${{ vars.CONTRACT_ID || env.DEFAULT_CONTRACT_ID }}\`
+
+          See the run's job summary for the smoke test output.
+          EOF
+          )
+          EXISTING=$(gh issue list --state open --search "${TITLE} in:title" --json number --jq '.[0].number // empty')
+          if [ -n "${EXISTING}" ]; then
+            gh issue comment "${EXISTING}" --body "${BODY}"
+          else
+            gh issue create --title "${TITLE}" --body "${BODY}"
+          fi
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>
