@@ -534,5 +534,8 @@ number; a PR that reg
 <!-- handsoff-issue-429 -->
 - #429: Make preview_resolve() round slash redistribution per loser like resolve()
 
-<!-- handsoff-issue-340 -->
-- #340: escalate() has the MAX_QUORUM_SIZE guard but not the paired check_quorum_bounds() call
+<!-- handsoff-issue-336 -->
+- #336: Basket questions (#30) can never actually be created — no submit_basket() entry point exists
+
+<!-- handsoff-issue-349 -->
+- #349: Basket questions settle with zero reported totals on the top-level QuestionResolved/QuestionRefunded event
