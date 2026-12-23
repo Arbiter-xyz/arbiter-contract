@@ -63,11 +63,20 @@ jobs:
           echo "Local WASM sha256: $HASH"
           sha256sum "$WASM" > "${WASM}.sha256"
 
+      - name: Upload WASM artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: contract-wasm
+          path: |
+            ${{ steps.hash.outputs.wasm_path }}
+            ${{ steps.hash.outputs.wasm_path }}.sha256
+          retention-days: 90
+
       - name: Upload WASM and hash as workflow artifact
         # Saves the bytecode and sidecar .sha256 file so the verify-hash job
         # and any downstream release step can retrieve them without re-building
         # (issue #497).
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: contract-wasm
           path: |
@@ -75,6 +84,15 @@ jobs:
             ${{ steps.hash.outputs.wasm_path }}.sha256
           if-no-files-found: error
 
+      - name: Attach WASM to GitHub Release
+        # Only when this run was triggered by a tag push (a real release).
+        # workflow_dispatch runs are verification-only and do not publish assets.
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
+        with:
+          files: |
+            ${{ steps.hash.outputs.wasm_path }}
+            ${{ steps.hash.outputs.wasm_path }}.sha256
 
   verify-hash:
     name: Verify deployed WASM hash
@@ -144,12 +162,12 @@ jobs:
       contents: write
     steps:
       - name: Download WASM artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           name: contract-wasm
           path: dist/
 
       - name: Attach WASM and hash to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
         with:
           files: dist/*

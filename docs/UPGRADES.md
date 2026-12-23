@@ -45,14 +45,16 @@ a public, cancellable announcement with an exit window:
   `executable_at - 1`. Once no window is left, `submit()`/`charge()` fail
   with `UpgradeInProgress` until the upgrade executes or is cancelled.
 - **Prepaid balances** can be withdrawn at any time via `withdraw_balance()`.
-- **Owed earnings** are withdrawable via `withdraw_owed()`, except for any
+- **Owed earnings** are withdrawable via `withdraw()` / `withdraw_to()`, except for any
   portion currently locked by a lending authority with `lock_owed()`; locked
-  owed cannot be released until the authority calls `unlock_owed()`.
+  owed cannot be released until the authority calls `release_owed()`.
 - **Stake** is not immediately withdrawable: a worker must call
   `begin_unstake()` to start the unbonding period, then wait
-  `max(MIN_UNBONDING_LEDGERS, timeout_ledgers)` ledgers before
-  `complete_unstake()` releases the funds. Plan ahead if you need to exit
-  before an upgrade executes.
+  `max(MIN_UNBONDING_LEDGERS, MAX_TIMEOUT_LEDGERS + MAX_DISPUTE_WINDOW_LEDGERS)` = 241,920 ledgers
+  (14 days at 5 s) before `complete_unstake()` releases the funds. This is
+  longer than `UPGRADE_DELAY_LEDGERS` (138,240 ledgers / 8 days), so a staker
+  who begins unbonding after a proposal is announced cannot exit before the
+  upgrade executes. Plan ahead if you need to exit before an upgrade executes.
 
 So at the moment new code starts running, every question still pending
 has already had its refund deadline pass under the old code. Nobody's
