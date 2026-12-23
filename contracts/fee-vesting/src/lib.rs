@@ -182,7 +182,14 @@ impl FeeVesting {
         env.storage().instance().set(&DataKey::End, &end);
         env.storage().instance().set(&DataKey::Total, &total);
         env.storage().instance().set(&DataKey::Claimed, &0i128);
+        bump_instance(&env);
         Ok(())
+    }
+
+    /// Permissionless keep-alive: re-extends the instance (and code) TTL so
+    /// a rarely-claimed schedule does not archive between claims.
+    pub fn touch(env: Env) {
+        bump_instance(&env);
     }
 
     /// Rotate the beneficiary that receives unlocked fee revenue.
@@ -308,6 +315,7 @@ impl FeeVesting {
         env.storage()
             .instance()
             .set(&DataKey::Claimed, &(claimed + amount));
+        bump_instance(&env);
 
         token::Client::new(&env, &token).transfer(
             &env.current_contract_address(),
@@ -397,6 +405,19 @@ impl FeeVesting {
 
 /// Multiply two non-negative i128 values into a 256-bit result represented as
 /// `(hi, lo)` 128-bit halves. Used only when `checked_mul` overflows.
+/// One day of ledgers at ~5 s/ledger.
+const DAY_LEDGERS: u32 = 17_280;
+/// Instance (and code) TTL target (~29 days), re-extended once it drops a
+/// day below that — the same target as the main contract's bump_instance().
+pub const INSTANCE_TTL_EXTEND_TO: u32 = 500_000;
+pub const INSTANCE_TTL_THRESHOLD: u32 = INSTANCE_TTL_EXTEND_TO - DAY_LEDGERS;
+
+fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
+
 fn mul_wide(a: i128, b: i128) -> (u128, u128) {
     let a = a as u128;
     let b = b as u128;
@@ -455,3 +476,5 @@ fn div_wide_by_i128((hi, lo): (u128, u128), divisor: i128) -> i128 {
 }
 
 mod test;
+#[cfg(test)]
+mod test_ttl;

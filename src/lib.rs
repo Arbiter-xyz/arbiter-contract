@@ -589,7 +589,8 @@ pub enum ContractError {
 
 /// `question_opened` topics: question_id; data: payer, token, amount,
 /// created_at, timeout_ledgers. Emitted whenever a question becomes Pending
-/// — by submit(), charge(), or import_question() on a migration target.
+/// — by submit(), charge(), reopen_question() (alongside QuestionReopened),
+/// or import_question() on a migration target.
 /// Together with QuestionSettled this lets an off-chain indexer rebuild the
 /// pending set without calling list_pending().
 #[contractevent]
@@ -1748,16 +1749,22 @@ impl OracleEscrow {
             },
         )?;
         if let Some(hash) = schema_hash {
-            env.storage()
+            // #651: the schema hash describes the question, so it must live
+            // at least as long as the question entry itself.
+            let hash_key = DataKey::QuestionSchemaHash(question_id);
+            env.storage().persistent().set(&hash_key, &hash);
+            if let Some(question) = env
+                .storage()
                 .persistent()
-                .set(&DataKey::QuestionSchemaHash(question_id), &hash);
+                .get::<_, Question>(&DataKey::Question(question_id))
+            {
+                Self::extend_question_ttl(env, &hash_key, &question);
+            }
         }
         if let Some(cat) = category {
             let key = DataKey::CategoryCount(cat);
             let count: u32 = env.storage().persistent().get(&key).unwrap_or(0);
-            env.storage()
-                .persistent()
-                .set(&key, &count.saturating_add(1));
+            Self::set_persistent(env, &key, &count.saturating_add(1));
         }
         Ok(())
     }
@@ -2678,6 +2685,10 @@ impl OracleEscrow {
         if env.storage().persistent().has(&basket_key) {
             Self::extend_asset_ttl(&env, &basket_key);
         }
+        let hash_key = DataKey::QuestionSchemaHash(question_id);
+        if env.storage().persistent().has(&hash_key) {
+            Self::extend_question_ttl(&env, &hash_key, &question);
+        }
 
         if matches!(
             question.status,
@@ -3399,7 +3410,7 @@ impl OracleEscrow {
             *bucket -= take;
             left -= take;
         }
-        Self::set_persistent(env, &key, &info);
+        Self::set_or_remove(env, &key, &info);
         StakeChanged {
             worker: worker.clone(),
             token: token.clone(),
@@ -4057,6 +4068,11 @@ impl OracleEscrow {
         };
         Self::store_question(&env, question_id, &reopened);
         Self::index_add(&env, question_id);
+        // #655: the previous incarnation's schema commitment was made for a
+        // different question; the reopened one carries none.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::QuestionSchemaHash(question_id));
 
         Self::bump_counter(&env, &DataKey::OpenQuestionCount);
         Self::bump_counter(&env, &DataKey::TotalOpenedCount);
@@ -4064,6 +4080,17 @@ impl OracleEscrow {
         QuestionReopened {
             question_id,
             payer,
+            amount,
+            created_at: now,
+            timeout_ledgers: existing.timeout_ledgers,
+        }
+        .publish(&env);
+        // #655: QuestionOpened's contract is "emitted whenever a question
+        // becomes Pending"; an indexer following it must see this one too.
+        QuestionOpened {
+            question_id,
+            payer: reopened.payer,
+            token: token_addr,
             amount,
             created_at: now,
             timeout_ledgers: existing.timeout_ledgers,
@@ -4436,7 +4463,7 @@ impl OracleEscrow {
             return Err(ContractError::NoLockToRelease);
         }
         let total_locked = locked - amount;
-        Self::set_persistent(&env, &DataKey::OwedLock(worker.clone()), &total_locked);
+        Self::set_or_remove(&env, &DataKey::OwedLock(worker.clone()), &total_locked);
         Self::bump_instance(&env);
         OwedReleased {
             worker,

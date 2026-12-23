@@ -156,3 +156,7 @@ echo
 echo "==> done"
 echo "    contract id: ${CONTRACT_ID}"
 echo "    admin:       ${ADMIN}"
+echo
+echo "==> verify deployed bytecode matches current source (issue #389)"
+echo "    stellar contract info interface --id ${CONTRACT_ID} --network ${NETWORK}"
+echo "    Record the verified address and date in README.md."
