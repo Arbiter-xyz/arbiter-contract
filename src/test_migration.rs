@@ -457,13 +457,13 @@ fn nobody_but_the_named_source_contract_can_import() {
 
     // Wrong `source`: rejected before anything else.
     assert_eq!(
-        new_c.try_import_question(&attacker, &p.token, &50, &payer, &AMOUNT, &1, &TIMEOUT),
+        new_c.try_import_question(&attacker, &p.token, &50, &payer, &AMOUNT, &1, &TIMEOUT, &None),
         Err(Ok(ContractError::MigrationNotAuthorized))
     );
     // Right `source`, but called by someone other than the source contract:
     // source.require_auth() fails (no auth is mocked), nothing is created.
     assert!(new_c
-        .try_import_question(&p.old, &p.token, &50, &payer, &AMOUNT, &1, &TIMEOUT)
+        .try_import_question(&p.old, &p.token, &50, &payer, &AMOUNT, &1, &TIMEOUT, &None)
         .is_err());
     assert!(new_c.try_get_question(&50).is_err());
 }
@@ -476,7 +476,7 @@ fn import_rejects_a_created_at_in_the_future() {
     let future = p.env.ledger().sequence() + 1;
     let payer = p.payers[0].clone();
     assert_eq!(
-        new_c.try_import_question(&p.old, &p.token, &50, &payer, &AMOUNT, &future, &TIMEOUT),
+        new_c.try_import_question(&p.old, &p.token, &50, &payer, &AMOUNT, &future, &TIMEOUT, &None),
         Err(Ok(ContractError::InvalidTimeout))
     );
     assert!(new_c.try_get_question(&50).is_err());
@@ -504,12 +504,13 @@ fn import_cannot_mint_a_question_without_funds_actually_arriving() {
                     AMOUNT,
                     1u32,
                     TIMEOUT,
+                    Option::<BytesN<32>>::None,
                 )
                     .into_val(&p.env),
                 sub_invokes: &[],
             },
         }])
-        .try_import_question(&p.old, &p.token, &50, &payer, &AMOUNT, &1, &TIMEOUT);
+        .try_import_question(&p.old, &p.token, &50, &payer, &AMOUNT, &1, &TIMEOUT, &None);
     assert!(res.is_err());
     assert!(new_c.try_get_question(&50).is_err());
     assert_eq!(bal(&p, &p.old), AMOUNT);
@@ -690,6 +691,7 @@ mod reentrancy {
             _amount: i128,
             _created_at: u32,
             _timeout_ledgers: u32,
+            _schema_hash: Option<BytesN<32>>,
         ) {
             let reentry_result = OracleEscrowClient::new(&env, &source)
                 .try_refund_timeout(&question_id);
@@ -749,4 +751,25 @@ mod reentrancy {
             payer_balance_before
         );
     }
+}
+
+/// #652: a question opened with submit_with_schema_hash() keeps its
+/// commitment on the target, and the source drops its copy.
+#[test]
+fn migration_carries_the_schema_hash_and_clears_the_source() {
+    let p = pair(0);
+    let old_c = OracleEscrowClient::new(&p.env, &p.old);
+    let new_c = OracleEscrowClient::new(&p.env, &p.new);
+    let payer = Address::generate(&p.env);
+    let hash = BytesN::from_array(&p.env, &[9u8; 32]);
+    p.env.mock_all_auths();
+    token::StellarAssetClient::new(&p.env, &p.token).mint(&payer, &AMOUNT);
+    old_c.submit_with_schema_hash(&payer, &1, &AMOUNT, &hash);
+    p.env.set_auths(&[]);
+    assert_eq!(old_c.get_question_schema_hash(&1), Some(hash.clone()));
+
+    assert_eq!(try_migrate(&p, &[1]), Ok(AMOUNT));
+
+    assert_eq!(new_c.get_question_schema_hash(&1), Some(hash));
+    assert_eq!(old_c.get_question_schema_hash(&1), None);
 }

@@ -10,6 +10,11 @@ use soroban_sdk::{
     xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, Symbol, Vec,
 };
 
+mod disputes;
+mod identity;
+mod reputation;
+mod views;
+
 /// 20% platform fee, integer basis points. Never floats.
 const PLATFORM_FEE_BPS: i128 = 2000;
 /// 5% of a losing worker's slashable stake (active + unbonding, not the
@@ -91,9 +96,9 @@ pub const MAX_TIMEOUT_LEDGERS: u32 = 120_960;
 /// Upper bound on the challenge window resolve_challengeable() opens, 7 days
 /// at a 5s close time. Unstaking is locked for MAX_TIMEOUT_LEDGERS plus this
 /// (see MIN_UNBONDING_LEDGERS), so a loser cannot outwait the slash that
-/// finalize_resolve() applies after the window. Enforcing the bound on
-/// resolve_challengeable() is tracked separately; the unbonding guarantee
-/// holds only for windows at or below it.
+/// finalize_resolve() applies after the window. resolve_challengeable()
+/// rejects any window of 0 or above this bound with InvalidTimeout, so the
+/// unbonding guarantee holds for every pending resolution.
 pub const MAX_DISPUTE_WINDOW_LEDGERS: u32 = 7 * DAY_LEDGERS;
 
 /// Largest `workers.len() + losing_workers.len()` resolve() accepts. Derived
@@ -344,85 +349,21 @@ impl OracleEscrow {
         let decimals = token::Client::new(&env, &token).decimals();
         env.storage()
             .instance()
-            .set(&AssetKey::TokenDecimals(token), &decimals);
+            .set(&AssetKey::TokenDecimals(token.clone()), &decimals);
         env.storage().instance().set(&DataKey::Platform, &platform);
         env.storage()
             .instance()
             .set(&DataKey::TimeoutLedgers, &timeout_ledgers);
         Self::bump_instance(&env);
+        ContractInitialized {
+            admin,
+            token,
+            platform,
+            timeout_ledgers,
+            decimals,
+        }
+        .publish(&env);
         Ok(())
-    }
-
-    /// Payer locks `amount` of the configured token into escrow for
-    /// `question_id`. Any i128 > 0 is accepted here — pricing tiers /
-    /// dynamic pricing are a backend policy, not a contract constraint.
-    /// Fee math divides before multiplying, so the full positive i128 range
-    /// is safe from intermediate overflow, far beyond any realistic USDC
-    /// amount even at seven decimal places.
-    pub fn submit(
-        env: Env,
-        payer: Address,
-        question_id: u64,
-        amount: i128,
-    ) -> Result<(), ContractError> {
-        let token_addr = Self::submit_core(&env, &payer, amount)?;
-        Self::open_question(&env, payer, question_id, amount, token_addr, None, None)
-    }
-
-    pub fn submit_with_schema_hash(
-        env: Env,
-        payer: Address,
-        question_id: u64,
-        amount: i128,
-        schema_hash: BytesN<32>,
-    ) -> Result<(), ContractError> {
-        let token_addr = Self::submit_core(&env, &payer, amount)?;
-        Self::open_question(&env, payer, question_id, amount, token_addr, Some(schema_hash), None)
-    }
-
-    pub fn submit_with_category(
-        env: Env,
-        payer: Address,
-        question_id: u64,
-        amount: i128,
-        category: Symbol,
-    ) -> Result<(), ContractError> {
-        let token_addr = Self::submit_core(&env, &payer, amount)?;
-        Self::open_question(&env, payer, question_id, amount, token_addr, None, Some(category))
-    }
-
-    /// Payer locks an admin-allowlisted SEP-41 asset for one question.
-    /// Amounts are always native token units; no decimal conversion occurs.
-    pub fn submit_asset(
-        env: Env,
-        payer: Address,
-        token: Address,
-        question_id: u64,
-        amount: i128,
-    ) -> Result<(), ContractError> {
-        Self::require_not_paused(&env)?;
-        payer.require_auth();
-        if amount <= 0 {
-            return Err(ContractError::InvalidAmount);
-        }
-        Self::require_allowed_token(&env, &token)?;
-        token::Client::new(&env, &token).transfer(&payer, &env.current_contract_address(), &amount);
-        Self::open_question(&env, payer, question_id, amount, token, None, None)
-    }
-
-    /// Shared prelude for submit / submit_with_schema_hash / submit_with_category:
-    /// checks pause state, authenticates payer, validates amount, transfers the
-    /// platform token, and returns the token address. submit_asset is excluded
-    /// because it uses a caller-supplied token and an allowlist check.
-    fn submit_core(env: &Env, payer: &Address, amount: i128) -> Result<Address, ContractError> {
-        Self::require_not_paused(env)?;
-        payer.require_auth();
-        if amount <= 0 {
-            return Err(ContractError::InvalidAmount);
-        }
-        let token_addr = Self::token(env)?;
-        token::Client::new(env, &token_addr).transfer(payer, &env.current_contract_address(), &amount);
-        Ok(token_addr)
     }
 
     /// Payer locks `amount` into a standing prepaid balance — one signature,
@@ -485,6 +426,8 @@ impl OracleEscrow {
             .checked_add(amount)
             .ok_or(ContractError::ArithmeticOverflow)?;
         Self::set_persistent(&env, &key, &updated);
+        // #634: index non-default-asset payers for migration tooling.
+        Self::track_participant(&env, &payer);
         Self::bump_instance(&env);
         PrepaidBalanceChanged {
             payer,
@@ -513,7 +456,7 @@ impl OracleEscrow {
 
         let token_addr = Self::token(&env)?;
         let updated = existing - amount;
-        Self::set_persistent(&env, &key, &updated);
+        Self::set_or_remove(&env, &key, &updated);
         Self::bump_instance(&env);
         token::Client::new(&env, &token_addr).transfer(
             &env.current_contract_address(),
@@ -521,9 +464,6 @@ impl OracleEscrow {
             &amount,
         );
 
-        let updated = existing - amount;
-        Self::set_or_remove(&env, &key, &updated);
-        Self::bump_instance(&env);
         PrepaidBalanceChanged {
             payer,
             token: token_addr,
@@ -550,16 +490,13 @@ impl OracleEscrow {
             return Err(ContractError::InsufficientBalance);
         }
         let updated = balance - amount;
-        Self::set_persistent(&env, &key, &updated);
+        Self::set_or_remove(&env, &key, &updated);
         Self::bump_instance(&env);
         token::Client::new(&env, &token).transfer(
             &env.current_contract_address(),
             &payer,
             &amount,
         );
-        let updated = balance - amount;
-        Self::set_or_remove(&env, &key, &updated);
-        Self::bump_instance(&env);
         PrepaidBalanceChanged {
             payer,
             token,
@@ -713,87 +650,17 @@ impl OracleEscrow {
         if amount > existing {
             return Err(ContractError::InsufficientBalance);
         }
-        Self::set_or_remove(env, &key, &(existing - amount));
+        let new_total = existing - amount;
+        Self::set_or_remove(env, &key, &new_total);
+        PrepaidBalanceChanged {
+            payer: payer.clone(),
+            token: token.clone(),
+            amount: -amount,
+            new_total,
+        }
+        .publish(env);
 
         Self::open_question(env, payer, question_id, amount, token, None, None)
-    }
-
-    /// Shared by submit() (fresh transfer) and charge() (drawn from an
-    /// existing balance) — both end with the identical escrowed, Pending
-    /// question that resolve()/refund()/refund_timeout() already know how
-    /// to settle. Funds have already moved into the contract by the time
-    /// this runs; this only ever records the question.
-    fn open_question(
-        env: &Env,
-        payer: Address,
-        question_id: u64,
-        amount: i128,
-        token: Address,
-        schema_hash: Option<BytesN<32>>,
-        category: Option<Symbol>,
-    ) -> Result<(), ContractError> {
-        let timeout_ledgers: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TimeoutLedgers)
-            .ok_or(ContractError::NotInitialized)?;
-        let created_at = env.ledger().sequence();
-        let timeout_ledgers = if let Some(up
-    fn open_question(
-        env: &Env,
-        payer: Address,
-        question_id: u64,
-        amount: i128,
-        token: Address,
-        schema_hash: Option<BytesN<32>>,
-        category: Option<Symbol>,
-    ) -> Result<(), ContractError> {
-        let timeout_ledgers: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TimeoutLedgers)
-            .ok_or(ContractError::NotInitialized)?;
-        let created_at = env.ledger().sequence();
-        let timeout_ledgers = if let Some(upgrade) = env
-            .storage()
-            .instance()
-            .get::<_, PendingUpgrade>(&DataKey::PendingUpgrade)
-        {
-            let latest_deadline = upgrade.executable_at.saturating_sub(1);
-            if latest_deadline <= created_at {
-                return Err(ContractError::UpgradeInProgress);
-            }
-            timeout_ledgers.min(latest_deadline - created_at)
-        } else {
-            timeout_ledgers
-        };
-
-        Self::record_question(
-            env,
-            question_id,
-            token.clone(),
-            Question {
-                payer,
-                amount,
-                status: Status::Pending,
-                created_at,
-                timeout_ledgers,
-                token: token.clone(),
-            },
-        )?;
-        if let Some(hash) = schema_hash {
-            env.storage()
-                .persistent()
-                .set(&DataKey::QuestionSchemaHash(question_id), &hash);
-        }
-        if let Some(cat) = category {
-            let key = DataKey::CategoryCount(cat);
-            let count: u32 = env.storage().persistent().get(&key).unwrap_or(0);
-            env.storage()
-                .persistent()
-                .set(&key, &count.saturating_add(1));
-        }
-        Ok(())
     }
 
     /// Stores a brand-new Pending question, indexes it, and emits
@@ -848,7 +715,7 @@ impl OracleEscrow {
         losing_workers: Vec<Address>,
         answer_hash: BytesN<32>,
     ) -> Result<(), ContractError> {
-        Self::require_resolver_or_admin(&env)?;
+        Self::require_resolver_else_admin(&env)?;
         Self::settle_resolution(&env, question_id, workers, losing_workers, Some(answer_hash))
     }
 
@@ -963,12 +830,17 @@ impl OracleEscrow {
     /// (get_resolved_count()) a worker needs before resolve_by_consensus()
     /// treats them as established and slashes a lone dissent. Mirrors the
     /// backend reputation gate's answer-count threshold.
+    /// Emits EstablishedAnswerCountChanged { old, new } unless unchanged (#654).
     pub fn set_established_answer_count(env: Env, count: u32) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
+        let old = Self::get_established_answer_count(env.clone());
         env.storage()
             .instance()
             .set(&DataKey::EstablishedAnswerCount, &count);
         Self::bump_instance(&env);
+        if old != count {
+            EstablishedAnswerCountChanged { old, new: count }.publish(&env);
+        }
         Ok(())
     }
 
@@ -1276,6 +1148,8 @@ impl OracleEscrow {
         Self::add_warming(&env, &mut info, amount)?;
         let new_total = info.settled + info.warming;
         Self::set_persistent(&env, &key, &info);
+        // #634: index non-default-asset stakers for migration tooling.
+        Self::track_participant(&env, &worker);
         Self::bump_instance(&env);
         StakeChanged {
             worker,
@@ -1356,18 +1230,19 @@ impl OracleEscrow {
         let token_addr = Self::token(&env)?;
         info.unbonding = 0;
         info.unbonding_release_at = 0;
-        Self::set_persistent(&env, &DataKey::Stake(worker.clone()), &info);
+        Self::set_or_remove(&env, &DataKey::Stake(worker.clone()), &info);
         Self::bump_instance(&env);
         token::Client::new(&env, &token_addr).transfer(
             &env.current_contract_address(),
             &worker,
             &amount,
         );
-
-        info.unbonding = 0;
-        info.unbonding_release_at = 0;
-        Self::set_or_remove(&env, &DataKey::Stake(worker), &info);
-        Self::bump_instance(&env);
+        UnstakeCompleted {
+            worker,
+            token: token_addr,
+            amount,
+        }
+        .publish(&env);
         Ok(amount)
     }
 
@@ -1601,16 +1476,13 @@ impl OracleEscrow {
             return Err(ContractError::InsufficientOwed);
         }
 
-        Self::set_persistent(env, &key, &(owed - amount));
+        Self::set_or_remove(env, &key, &(owed - amount));
         Self::bump_instance(env);
         token::Client::new(env, token).transfer(
             &env.current_contract_address(),
             recipient,
             &amount,
         );
-
-        Self::set_or_remove(env, &key, &(owed - amount));
-        Self::bump_instance(env);
         WorkerPaid {
             worker: worker.clone(),
             recipient: recipient.clone(),
@@ -1706,6 +1578,10 @@ impl OracleEscrow {
         let basket_key = AssetKey::QuestionBasket(question_id);
         if env.storage().persistent().has(&basket_key) {
             Self::extend_asset_ttl(&env, &basket_key);
+        }
+        let hash_key = DataKey::QuestionSchemaHash(question_id);
+        if env.storage().persistent().has(&hash_key) {
+            Self::extend_question_ttl(&env, &hash_key, &question);
         }
 
         if matches!(
@@ -1836,6 +1712,11 @@ impl OracleEscrow {
     /// settlement on a narrower, lower-value key than the one controlling
     /// fund recovery and admin succession.
     ///
+    /// While a resolver is set, resolve() requires the resolver's auth only;
+    /// the admin's auth is NOT accepted for resolve() (#639). If the resolver
+    /// key is lost, the admin recovers by calling `set_resolver(None)` (or
+    /// rotating to a new key), which only needs the admin's auth.
+    ///
     /// Calling with `Some(resolver)` is idempotent: a second call replaces
     /// the previous delegate. Calling with `None` revokes the delegation;
     /// after revocation only the admin may call resolve() again.
@@ -1895,9 +1776,16 @@ impl OracleEscrow {
     /// contract address, storage and token balance never move, so there is
     /// no second contract that could also claim a question. The delay is the
     /// exit window: see UPGRADE_DELAY_LEDGERS. Proposing again replaces the
-    /// pending upgrade and restarts the delay.
+    /// pending upgrade and restarts the delay; the replaced proposal is
+    /// announced with UpgradeCancelled before the new UpgradeProposed (#654).
     pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
+        if let Ok(previous) = Self::pending_upgrade(&env) {
+            UpgradeCancelled {
+                wasm_hash: previous.wasm_hash,
+            }
+            .publish(&env);
+        }
         let executable_at = env.ledger().sequence().saturating_add(UPGRADE_DELAY_LEDGERS);
         let upgrade = PendingUpgrade {
             wasm_hash: new_wasm_hash.clone(),
@@ -1954,27 +1842,20 @@ impl OracleEscrow {
         CONTRACT_VERSION
     }
 
-    /// Read-only: the stored Question for `question_id` (any status), or
-    /// QuestionNotFound if no such id was ever opened in this instance.
-    pub fn get_question(env: Env, question_id: u64) -> Result<Question, ContractError> {
-        Self::load_question(&env, question_id)
-    }
-
-    /// Shared internal read: every resolve/escalate/challenge path loads a
-    /// Question through this one function so "not found" is one error, not
-    /// seven slightly different copies of the same storage read.
-    fn load_question(env: &Env, question_id: u64) -> Result<Question, ContractError> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Question(question_id))
-            .ok_or(ContractError::QuestionNotFound)
-    }
-
     /// Read-only batch form of get_question() for indexers and dashboards:
     /// one call instead of N. Output is in input order, with `None` at the
     /// position of any id that doesn't exist rather than failing the whole
     /// call. No maximum length is enforced here; simulation resource limits
     /// bound it in practice.
+    /// #650: the schema-hash commitment stored by `submit_with_schema_hash()`
+    /// (or carried over by `import_question()`), or `None` if the question
+    /// was opened without one.
+    pub fn get_question_schema_hash(env: Env, question_id: u64) -> Option<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::QuestionSchemaHash(question_id))
+    }
+
     pub fn get_questions(env: Env, question_ids: Vec<u64>) -> Vec<Option<Question>> {
         let mut out = Vec::new(&env);
         for question_id in question_ids.iter() {
@@ -1983,11 +1864,10 @@ impl OracleEscrow {
         out
     }
 
-    // NOTE: DataKey::CategoryCount is declared but nothing increments it
-    // anywhere in this contract yet — submit()/resolve() don't bump it per
-    // category. This getter is correct (reads the real key, 0 if absent)
-    // but will return 0 for every category until a writer is added
-    // alongside it. Tracked as open work (Arbiter-xyz/arbiter-contract#177).
+    /// Number of questions opened via `submit_with_category()` with this
+    /// `category` (incremented in `open_question()`). It is a cumulative
+    /// counter: settling, refunding or migrating a question never
+    /// decrements it. Returns 0 for a category never used.
     pub fn get_category_count(env: Env, category: Symbol) -> u32 {
         env.storage()
             .persistent()
@@ -2226,6 +2106,13 @@ impl OracleEscrow {
             let payer = question.payer.clone();
             let created_at = question.created_at;
             let timeout_ledgers = question.timeout_ledgers;
+            // #652: carry the schema-hash commitment to the target and drop
+            // the source copy now that the question is Migrated here.
+            let hash_key = DataKey::QuestionSchemaHash(question_id);
+            let schema_hash: Option<BytesN<32>> = env.storage().persistent().get(&hash_key);
+            if schema_hash.is_some() {
+                env.storage().persistent().remove(&hash_key);
+            }
             Self::settle_question(&env, question_id, &key, &mut question, Status::Migrated);
 
             // The target pulls the funds (rather than us pushing them) so the
@@ -2251,6 +2138,7 @@ impl OracleEscrow {
                 &amount,
                 &created_at,
                 &timeout_ledgers,
+                &schema_hash,
             );
 
             total = total
@@ -2283,6 +2171,7 @@ impl OracleEscrow {
         amount: i128,
         created_at: u32,
         timeout_ledgers: u32,
+        schema_hash: Option<BytesN<32>>,
     ) -> Result<(), ContractError> {
         let allowed: Address = env
             .storage()
@@ -2333,7 +2222,13 @@ impl OracleEscrow {
                 timeout_ledgers,
                 token,
             },
-        )
+        )?;
+        if let Some(hash) = schema_hash {
+            env.storage()
+                .persistent()
+                .set(&DataKey::QuestionSchemaHash(question_id), &hash);
+        }
+        Ok(())
     }
 
     /// Shared slash-and-redistribute step of every settlement path
@@ -2345,6 +2240,19 @@ impl OracleEscrow {
     /// last stroop. Returns (platform_take, slash_redist_per_worker,
     /// total_slashed); the caller credits each worker with
     /// `slash_redist_per_worker` on top of their base share.
+    /// #644: splits one loser's `slashed` amount across `n` winners.
+    /// SLASH_REDISTRIBUTE_BPS goes to the winners (integer-divided by `n`),
+    /// the rest plus the division remainder goes to the platform. Returns
+    /// (per-winner share, platform part). Shared by distribute_slashes()
+    /// and preview_resolve() so the preview rounds exactly like resolve().
+    fn split_slash(slashed: i128, n: i128) -> (i128, i128) {
+        let worker_portion = Self::mul_bps(slashed, SLASH_REDISTRIBUTE_BPS);
+        let platform_portion = slashed - worker_portion;
+        let redist_share = worker_portion / n;
+        let redist_dust = worker_portion - redist_share * n;
+        (redist_share, platform_portion + redist_dust)
+    }
+
     fn distribute_slashes(
         env: &Env,
         question_id: u64,
@@ -2359,21 +2267,12 @@ impl OracleEscrow {
         for loser in losing_workers.iter() {
             let slashed = Self::slash(env, question_token, &loser, slash_cap);
             if slashed > 0 {
-                // Split: worker_portion redistributed to winners,
-                // platform_portion retained by the platform.
-                let worker_portion = Self::mul_bps(slashed, SLASH_REDISTRIBUTE_BPS);
-                let platform_portion = slashed - worker_portion;
-                // Per-winner share of worker_portion; remainder to platform.
-                let redist_share = worker_portion / n;
-                let redist_dust = worker_portion - redist_share * n;
+                let (redist_share, platform_part) = Self::split_slash(slashed, n);
                 slash_redist_per_worker = slash_redist_per_worker
                     .checked_add(redist_share)
                     .ok_or(ContractError::ArithmeticOverflow)?;
                 platform_take = platform_take
-                    .checked_add(platform_portion)
-                    .ok_or(ContractError::ArithmeticOverflow)?;
-                platform_take = platform_take
-                    .checked_add(redist_dust)
+                    .checked_add(platform_part)
                     .ok_or(ContractError::ArithmeticOverflow)?;
                 total_slashed = total_slashed
                     .checked_add(slashed)
@@ -2421,7 +2320,7 @@ impl OracleEscrow {
             *bucket -= take;
             left -= take;
         }
-        Self::set_persistent(env, &key, &info);
+        Self::set_or_remove(env, &key, &info);
         StakeChanged {
             worker: worker.clone(),
             token: token.clone(),
@@ -2474,6 +2373,84 @@ impl OracleEscrow {
         } else {
             Some(pending)
         };
+    }
+
+    /// settled + warming + unbonding, overflow-checked.
+    fn stake_info_total(info: &StakeInfo) -> Result<i128, ContractError> {
+        info.settled
+            .checked_add(info.warming)
+            .and_then(|s| s.checked_add(info.unbonding))
+            .ok_or(ContractError::ArithmeticOverflow)
+    }
+
+    /// #635: rejects a migrated StakeInfo whose buckets are negative or whose
+    /// `warming` does not equal the sum of its tranches.
+    fn validate_stake_info(info: &StakeInfo) -> Result<(), ContractError> {
+        if info.settled < 0 || info.warming < 0 || info.unbonding < 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        let mut tranche_sum: i128 = 0;
+        if let Some(tranches) = info.warming_tranches.clone() {
+            for t in tranches.iter() {
+                if t.amount <= 0 {
+                    return Err(ContractError::InvalidAmount);
+                }
+                tranche_sum = tranche_sum
+                    .checked_add(t.amount)
+                    .ok_or(ContractError::ArithmeticOverflow)?;
+            }
+        }
+        if tranche_sum != info.warming {
+            return Err(ContractError::InvalidAmount);
+        }
+        Ok(())
+    }
+
+    /// #635: merges a migrated StakeInfo into the target's. Warming tranches
+    /// keep their original `since` and are inserted in ledger order so the
+    /// list stays oldest-first; unbonding keeps the later release ledger so
+    /// neither side's stake becomes claimable early.
+    fn merge_stake_info(
+        env: &Env,
+        info: &mut StakeInfo,
+        incoming: &StakeInfo,
+    ) -> Result<(), ContractError> {
+        info.settled = info
+            .settled
+            .checked_add(incoming.settled)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+        if let Some(new_tranches) = incoming.warming_tranches.clone() {
+            let mut tranches = info
+                .warming_tranches
+                .clone()
+                .unwrap_or_else(|| Vec::new(env));
+            for t in new_tranches.iter() {
+                let mut idx = tranches.len();
+                while idx > 0 && tranches.get(idx - 1).unwrap().since > t.since {
+                    idx -= 1;
+                }
+                tranches.insert(idx, t);
+            }
+            info.warming = info
+                .warming
+                .checked_add(incoming.warming)
+                .ok_or(ContractError::ArithmeticOverflow)?;
+            info.warming_tranches = if tranches.is_empty() {
+                None
+            } else {
+                Some(tranches)
+            };
+        }
+        if incoming.unbonding > 0 {
+            info.unbonding = info
+                .unbonding
+                .checked_add(incoming.unbonding)
+                .ok_or(ContractError::ArithmeticOverflow)?;
+            info.unbonding_release_at = info
+                .unbonding_release_at
+                .max(incoming.unbonding_release_at);
+        }
+        Ok(())
     }
 
     /// Credits a new top-up to the warming bucket on its own clock.
@@ -2571,12 +2548,9 @@ impl OracleEscrow {
             .checked_add(amount)
             .ok_or(ContractError::ArithmeticOverflow)?;
         Self::set_persistent(env, &key, &updated);
-        // Track in participant index for #48 migration (default-token path only).
-        if let Ok(default_token) = Self::token(env) {
-            if *token == default_token {
-                Self::track_participant(env, worker);
-            }
-        }
+        // Track in participant index for #48 migration, for every asset (#634).
+        // track_participant() is idempotent, so multi-asset users stay unique.
+        Self::track_participant(env, worker);
         Ok(())
     }
 
@@ -2601,14 +2575,15 @@ impl OracleEscrow {
     ///
     /// Check order:
     /// 1. If a resolver is set (`DataKey::Resolver` present), require that
-    ///    address's auth.  The admin is NOT required — the resolver alone is
-    ///    sufficient.
+    ///    address's auth.  The admin is NOT required and NOT accepted — the
+    ///    resolver alone gates resolve() (#639: "resolver, else admin", not
+    ///    "either").
     /// 2. If no resolver is set, fall back to requiring the admin's auth,
     ///    exactly as `require_admin()` does.
     ///
     /// The resolver has no authority over any other admin-gated function;
     /// this helper is only called from `resolve()`.
-    fn require_resolver_or_admin(env: &Env) -> Result<(), ContractError> {
+    fn require_resolver_else_admin(env: &Env) -> Result<(), ContractError> {
         // NotInitialized guard: Admin must exist for the contract to be live.
         let _admin: Address = env
             .storage()
@@ -3078,6 +3053,11 @@ impl OracleEscrow {
         };
         Self::store_question(&env, question_id, &reopened);
         Self::index_add(&env, question_id);
+        // #655: the previous incarnation's schema commitment was made for a
+        // different question; the reopened one carries none.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::QuestionSchemaHash(question_id));
 
         Self::bump_counter(&env, &DataKey::OpenQuestionCount);
         Self::bump_counter(&env, &DataKey::TotalOpenedCount);
@@ -3085,6 +3065,17 @@ impl OracleEscrow {
         QuestionReopened {
             question_id,
             payer,
+            amount,
+            created_at: now,
+            timeout_ledgers: existing.timeout_ledgers,
+        }
+        .publish(&env);
+        // #655: QuestionOpened's contract is "emitted whenever a question
+        // becomes Pending"; an indexer following it must see this one too.
+        QuestionOpened {
+            question_id,
+            payer: reopened.payer,
+            token: token_addr,
             amount,
             created_at: now,
             timeout_ledgers: existing.timeout_ledgers,
@@ -3112,7 +3103,10 @@ impl OracleEscrow {
     /// `max = u32::MAX` to effectively clear the bounds back to unbounded.
     pub fn set_quorum_bounds(env: Env, min: u32, max: u32) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
-        if min > max {
+        // #636: a min above the fixed MAX_QUORUM_SIZE cap would make every
+        // settlement path fail (quorums small enough to pass QuorumTooLarge
+        // would be below min), so reject it up front.
+        if min > max || min > MAX_QUORUM_SIZE {
             return Err(ContractError::InvalidAmount);
         }
         let (old_min, old_max) = Self::get_quorum_bounds(env.clone());
@@ -3216,20 +3210,23 @@ impl OracleEscrow {
 
         let slash_cap = amount * SLASH_CAP_BPS_OF_AMOUNT / BPS_DENOM;
         let question_token = Self::question_token(&env, question_id)?;
+        // #644: split each loser's slash separately, exactly as
+        // distribute_slashes() does, so per-loser rounding dust lands on the
+        // platform in the preview too.
         let mut total_slashed: i128 = 0;
+        let mut redist_share: i128 = 0;
+        let mut slash_platform: i128 = 0;
         for loser in losing_workers.iter() {
-            total_slashed += Self::preview_slash(&env, &question_token, &loser, slash_cap);
+            let slashed = Self::preview_slash(&env, &question_token, &loser, slash_cap);
+            if slashed > 0 {
+                let (share, platform_part) = Self::split_slash(slashed, n);
+                redist_share += share;
+                slash_platform += platform_part;
+                total_slashed += slashed;
+            }
         }
 
-        // Mirror the redistribution split from resolve(): SLASH_REDISTRIBUTE_BPS
-        // fraction of total_slashed goes to workers (split across n), the rest
-        // to the platform.
-        let worker_portion = Self::mul_bps(total_slashed, SLASH_REDISTRIBUTE_BPS);
-        let platform_portion = total_slashed - worker_portion;
-        let redist_share = worker_portion / n;
-        let redist_dust = worker_portion - redist_share * n;
-
-        let gross_platform_take = fee + dust + platform_portion + redist_dust;
+        let gross_platform_take = fee + dust + slash_platform;
         let public_goods_take = Self::get_public_goods_config(env.clone())
             .map(|(_, bps)| Self::mul_bps(gross_platform_take, bps as i128))
             .unwrap_or(0);
@@ -3325,10 +3322,9 @@ impl OracleEscrow {
         if threshold < 0 {
             return Err(ContractError::InvalidAmount);
         }
-        env.storage()
-            .persistent()
-            .set(&DataKey::TopUpThreshold(payer.clone()), &threshold);
-        Self::extend_persistent(&env, &DataKey::TopUpThreshold(payer.clone()));
+        // #645: 0 clears the threshold by removing the entry, so it stops
+        // paying rent; get_top_up_threshold() already defaults to 0.
+        Self::set_or_remove(&env, &DataKey::TopUpThreshold(payer.clone()), &threshold);
 
         Self::bump_instance(&env);
         TopUpThresholdSet { payer, threshold }.publish(&env);
@@ -3388,12 +3384,21 @@ impl OracleEscrow {
     /// Admin-only. Registers the one address allowed to call
     /// lock_owed()/release_owed() — e.g. a separate lending-protocol
     /// contract. Overwrites any previous registration.
+    /// Emits LendingAuthorityChanged { old, new } unless unchanged (#654).
     pub fn set_lending_authority(env: Env, authority: Address) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
+        let old: Option<Address> = env.storage().instance().get(&DataKey::LendingAuthority);
         env.storage()
             .instance()
             .set(&DataKey::LendingAuthority, &authority);
         Self::bump_instance(&env);
+        if old.as_ref() != Some(&authority) {
+            LendingAuthorityChanged {
+                old,
+                new: authority,
+            }
+            .publish(&env);
+        }
         Ok(())
     }
 
@@ -3448,7 +3453,7 @@ impl OracleEscrow {
             return Err(ContractError::NoLockToRelease);
         }
         let total_locked = locked - amount;
-        Self::set_persistent(&env, &DataKey::OwedLock(worker.clone()), &total_locked);
+        Self::set_or_remove(&env, &DataKey::OwedLock(worker.clone()), &total_locked);
         Self::bump_instance(&env);
         OwedReleased {
             worker,
@@ -3668,6 +3673,18 @@ impl OracleEscrow {
         message.append(&expiry_ledger.to_xdr(&env));
         env.crypto()
             .ed25519_verify(&attestor_pubkey, &message, &signature);
+
+        // #637: attestations are monotonic. Replaying an older (still
+        // unexpired) signed claim must not shorten a newer attestation.
+        let existing: Option<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::KycAttestation(subject.clone()));
+        if let Some(existing) = existing {
+            if expiry_ledger <= existing {
+                return Err(ContractError::InvalidKycExpiry);
+            }
+        }
 
         Self::set_persistent(&env, &DataKey::KycAttestation(subject.clone()), &expiry_ledger);
         Self::bump_instance(&env);
@@ -4076,14 +4093,16 @@ impl OracleEscrow {
                 let owed_key = Self::owed_key(&env, &token, &address)?;
                 let balance_key = Self::balance_key(&env, &token, &address)?;
 
-                let stake_info: StakeInfo = env
+                let mut stake_info: StakeInfo = env
                     .storage()
                     .persistent()
                     .get(&stake_key)
                     .unwrap_or_default();
-                let stake_amount = stake_info.settled
-                    + stake_info.warming
-                    + stake_info.unbonding;
+                // #635: roll matured tranches into settled first, then hand
+                // the target every bucket separately so warming stake keeps
+                // its remaining warmup and unbonding stake its release ledger.
+                Self::mature_warming(&env, &mut stake_info);
+                let stake_amount = Self::stake_info_total(&stake_info)?;
 
                 let owed_amount: i128 = env
                     .storage()
@@ -4136,7 +4155,7 @@ impl OracleEscrow {
                         &this,
                         &token,
                         &address,
-                        &stake_amount,
+                        &stake_info,
                         &owed_amount,
                         &balance_amount,
                     );
@@ -4167,8 +4186,11 @@ impl OracleEscrow {
     /// token or an independently admin-allowlisted asset — the same per-token
     /// requirement migrate_pending()/import_question() impose — so the target
     /// must allowlist every asset whose balances are being moved. For each
-    /// address it credits the given Stake (as settled stake, no warmup),
-    /// Owed, and Balance amounts in that token's scoped storage (the default
+    /// address it merges the given StakeInfo bucket by bucket (#635: settled
+    /// stays settled, warming tranches keep their original `since` ledger so
+    /// they still need the remaining warmup, and unbonding stake keeps the
+    /// later of the two release ledgers), and credits the Owed and Balance
+    /// amounts in that token's scoped storage (the default
     /// token keeps its original DataKey::* slots), then pulls the
     /// corresponding token transfer from the source. Any failure reverts the
     /// whole import.
@@ -4178,7 +4200,7 @@ impl OracleEscrow {
         source: Address,
         token: Address,
         address: Address,
-        stake_amount: i128,
+        stake: StakeInfo,
         owed_amount: i128,
         balance_amount: i128,
     ) -> Result<(), ContractError> {
@@ -4191,9 +4213,11 @@ impl OracleEscrow {
             return Err(ContractError::MigrationNotAuthorized);
         }
         source.require_auth();
-        if stake_amount < 0 || owed_amount < 0 || balance_amount < 0 {
+        if owed_amount < 0 || balance_amount < 0 {
             return Err(ContractError::InvalidAmount);
         }
+        Self::validate_stake_info(&stake)?;
+        let stake_amount = Self::stake_info_total(&stake)?;
         // #352: previously this hard-rejected every token except the target's
         // own default, so a non-default-asset balance could never be migrated
         // without reverting. Requiring it to be the default OR admin-allowlisted
@@ -4215,7 +4239,9 @@ impl OracleEscrow {
             );
         }
 
-        // Credit stake (as settled — no warmup reset on migrated stake).
+        // Credit stake bucket by bucket (#635) instead of collapsing it all
+        // into settled, which let warming stake skip STAKE_WARMUP_LEDGERS and
+        // revived stake that was already unbonding.
         if stake_amount > 0 {
             let stake_key = Self::stake_key(&env, &token, &address)?;
             let mut info: StakeInfo = env
@@ -4223,10 +4249,8 @@ impl OracleEscrow {
                 .persistent()
                 .get(&stake_key)
                 .unwrap_or_default();
-            info.settled = info
-                .settled
-                .checked_add(stake_amount)
-                .ok_or(ContractError::ArithmeticOverflow)?;
+            Self::merge_stake_info(&env, &mut info, &stake)?;
+            Self::mature_warming(&env, &mut info);
             Self::set_persistent(&env, &stake_key, &info);
             Self::track_participant(&env, &address);
         }
@@ -4473,6 +4497,13 @@ impl OracleEscrow {
     ) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
 
+        // #633: a zero window can never be challenged, and an oversized one
+        // (up to u32::MAX) pushes the deadline past any reachable ledger, so
+        // finalize_resolve() never passes and escrow plus any bond freeze.
+        if dispute_window_ledgers == 0 || dispute_window_ledgers > MAX_DISPUTE_WINDOW_LEDGERS {
+            return Err(ContractError::InvalidTimeout);
+        }
+
         Self::validate_quorum(&env, &workers, &losing_workers)?;
 
         let mut question = Self::load_question(&env, question_id)?;
@@ -4511,433 +4542,6 @@ impl OracleEscrow {
     /// The question must be in ResolvedPending status and must have an
     /// unexpired dispute window (current ledger < dispute_deadline). The bond
     /// must be at least 10% of the question amount (CHALLENGE_BOND_MIN_BPS,
-    /// rounded up to the nearest stroop).
-    pub fn post_challenge_bond(
-        env: Env,
-        challenger: Address,
-        question_id: u64,
-        amount: i128,
-    ) -> Result<(), ContractError> {
-        Self::require_not_paused(&env)?;
-        challenger.require_auth();
-
-        if amount <= 0 {
-            return Err(ContractError::InvalidBondAmount);
-        }
-
-        let question = Self::load_question(&env, question_id)?;
-        if question.status != Status::ResolvedPending {
-            return Err(ContractError::NoChallengeableResolution);
-        }
-
-        // 10% of the question amount, with positive integer rounding up so
-        // even small questions have a meaningful, non-zero minimum bond.
-        let minimum_bond = question
-            .amount
-            .checked_mul(CHALLENGE_BOND_MIN_BPS)
-            .and_then(|value| value.checked_add(BPS_DENOM - 1))
-            .map(|value| value / BPS_DENOM)
-            .ok_or(ContractError::ArithmeticOverflow)?;
-        if amount < minimum_bond {
-            return Err(ContractError::InvalidBondAmount);
-        }
-
-        let pending_res: PendingResolution = env
-            .storage()
-            .persistent()
-            .get(&DataKey::PendingResolution(question_id))
-            .ok_or(ContractError::NoPendingResolution)?;
-
-        // Bond must be posted before the dispute window closes. Ledger == dispute_deadline is
-        // the dead ledger: refused here and by finalize_resolve(), so neither can run at it.
-        if env.ledger().sequence() >= pending_res.dispute_deadline {
-            return Err(ContractError::NoChallengeableResolution);
-        }
-
-        // Reject if dispute_resolve() has already flagged this resolution.
-        // finalize_resolve() will refuse a disputed resolution forever (#184),
-        // so a bond posted after the flag can never be returned or forfeited.
-        if pending_res.disputed {
-            return Err(ContractError::NoChallengeableResolution);
-        }
-
-        // Only one bond per question at a time.
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::ChallengerBond(question_id))
-        {
-            return Err(ContractError::BondAlreadyPosted);
-        }
-
-        let token_addr = Self::token(&env)?;
-        token::Client::new(&env, &token_addr).transfer(
-            &challenger,
-            &env.current_contract_address(),
-            &amount,
-        );
-
-        let bond_entry = ChallengerBondEntry { challenger: challenger.clone(), amount };
-        Self::set_persistent(&env, &DataKey::ChallengerBond(question_id), &bond_entry);
-        Self::bump_instance(&env);
-
-        ChallengeBondPosted { question_id, challenger, amount }.publish(&env);
-        Ok(())
-    }
-
-    /// Admin-only: flags the in-flight PendingResolution for `question_id`
-    /// as disputed. finalize_resolve() will refuse to execute while this flag
-    /// is set — the admin must resolve the dispute out of band and then call
-    /// admin_override_resolution() (or refund the question directly) to unblock.
-    ///
-    /// Permissionless variant: see post_challenge_bond() — anyone can post a
-    /// bond to signal disagreement; the admin inspects and calls this if the
-    /// challenge has merit.
-    pub fn dispute_resolve(env: Env, question_id: u64) -> Result<(), ContractError> {
-        Self::require_admin(&env)?;
-
-        let mut pending_res: PendingResolution = env
-            .storage()
-            .persistent()
-            .get(&DataKey::PendingResolution(question_id))
-            .ok_or(ContractError::NoPendingResolution)?;
-
-        pending_res.disputed = true;
-        Self::set_persistent(&env, &DataKey::PendingResolution(question_id), &pending_res);
-        Self::bump_instance(&env);
-
-        ResolutionDisputed { question_id }.publish(&env);
-        Ok(())
-    }
-
-    /// Settles any ChallengerBond on a disputed question by returning the bond
-    /// to the challenger and emitting `ChallengeBondSettled { returned: true }`.
-    fn settle_disputed_bond(env: &Env, question_id: u64) -> Result<(), ContractError> {
-        let bond_key = DataKey::ChallengerBond(question_id);
-        if let Some(bond) = env
-            .storage()
-            .persistent()
-            .get::<_, ChallengerBondEntry>(&bond_key)
-        {
-            let token_addr = Self::token(env)?;
-            token::Client::new(env, &token_addr).transfer(
-                &env.current_contract_address(),
-                &bond.challenger,
-                &bond.amount,
-            );
-            env.storage().persistent().remove(&bond_key);
-            ChallengeBondSettled {
-                question_id,
-                challenger: bond.challenger,
-                amount: bond.amount,
-                returned: true,
-            }
-            .publish(env);
-        }
-        Ok(())
-    }
-
-    /// Admin-only (#184): unblocks and settles a question whose PendingResolution
-    /// was flagged via dispute_resolve().
-    ///
-    /// - If `workers` is non-empty, resolves the question (`Status::Resolved`)
-    ///   using the admin-supplied `workers` and `losing_workers` with the same
-    ///   fee, slash-redistribution, and public-goods routing rules as resolve().
-    /// - If `workers` is empty (and `losing_workers` is empty), refunds the
-    ///   question (`Status::Refunded`) back to the payer.
-    ///
-    /// Any ChallengerBond posted on the question is returned to the challenger
-    /// with `ChallengeBondSettled { returned: true }`, and `PendingResolution`
-    /// is cleaned up.
-    pub fn admin_override_resolution(
-        env: Env,
-        question_id: u64,
-        workers: Vec<Address>,
-        losing_workers: Vec<Address>,
-    ) -> Result<(), ContractError> {
-        Self::require_admin(&env)?;
-
-        let pending_res: PendingResolution = env
-            .storage()
-            .persistent()
-            .get(&DataKey::PendingResolution(question_id))
-            .ok_or(ContractError::NoPendingResolution)?;
-        if !pending_res.disputed {
-            return Err(ContractError::QuestionNotDisputed);
-        }
-
-        let key = DataKey::Question(question_id);
-        let mut question = Self::load_question(&env, question_id)?;
-        if question.status != Status::ResolvedPending {
-            return Err(ContractError::NoPendingResolution);
-        }
-
-        if workers.is_empty() {
-            if !losing_workers.is_empty() {
-                return Err(ContractError::NoWorkers);
-            }
-            let question_token = Self::question_token(&env, question_id)?;
-            token::Client::new(&env, &question_token).transfer(
-                &env.current_contract_address(),
-                &question.payer,
-                &question.amount,
-            );
-            Self::settle_disputed_bond(&env, question_id)?;
-            env.storage()
-                .persistent()
-                .remove(&DataKey::PendingResolution(question_id));
-            Self::settle_question(&env, question_id, &key, &mut question, Status::Refunded);
-            QuestionRefunded {
-                question_id,
-                payer: question.payer,
-                amount: question.amount,
-                via_timeout: false,
-            }
-            .publish(&env);
-            return Ok(());
-        }
-
-        if workers.len().saturating_add(losing_workers.len()) > MAX_QUORUM_SIZE {
-            return Err(ContractError::QuorumTooLarge);
-        }
-        Self::check_quorum_bounds(&env, workers.len().saturating_add(losing_workers.len()))?;
-        Self::validate_worker_lists(&workers, &losing_workers)?;
-
-        let platform: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Platform)
-            .ok_or(ContractError::NotInitialized)?;
-        let question_token = Self::question_token(&env, question_id)?;
-        let token_client = token::Client::new(&env, &question_token);
-
-        let amount = question.amount;
-        let fee = Self::mul_bps(amount, PLATFORM_FEE_BPS);
-        let pool = amount - fee;
-        let n = workers.len() as i128;
-        let share = pool / n;
-        let dust = pool - share * n;
-
-        let slash_cap = Self::mul_bps(amount, SLASH_CAP_BPS_OF_AMOUNT);
-        let mut platform_take = fee + dust;
-        let mut total_slashed: i128 = 0;
-        let mut slash_redist_per_worker: i128 = 0;
-        for loser in losing_workers.iter() {
-            let slashed = Self::slash(&env, &question_token, &loser, slash_cap);
-            if slashed > 0 {
-                let worker_portion = Self::mul_bps(slashed, SLASH_REDISTRIBUTE_BPS);
-                let platform_portion = slashed - worker_portion;
-                let redist_share = worker_portion / n;
-                let redist_dust = worker_portion - redist_share * n;
-                slash_redist_per_worker = slash_redist_per_worker
-                    .checked_add(redist_share)
-                    .ok_or(ContractError::ArithmeticOverflow)?;
-                platform_take = platform_take
-                    .checked_add(platform_portion)
-                    .ok_or(ContractError::ArithmeticOverflow)?;
-                platform_take = platform_take
-                    .checked_add(redist_dust)
-                    .ok_or(ContractError::ArithmeticOverflow)?;
-                total_slashed = total_slashed
-                    .checked_add(slashed)
-                    .ok_or(ContractError::ArithmeticOverflow)?;
-                WorkerSlashed {
-                    question_id,
-                    worker: loser,
-                    amount: slashed,
-                }
-                .publish(&env);
-            }
-        }
-        let worker_credit = share
-            .checked_add(slash_redist_per_worker)
-            .ok_or(ContractError::ArithmeticOverflow)?;
-        for worker in workers.iter() {
-            Self::credit_owed(&env, &question_token, &worker, worker_credit)?;
-            WorkerCredited {
-                question_id,
-                worker: worker.clone(),
-                amount: worker_credit,
-            }
-            .publish(&env);
-            Self::record_resolved_credit(&env, &worker);
-        }
-
-        Self::settle_disputed_bond(&env, question_id)?;
-
-        if platform_take > 0 {
-            let public_goods_bps: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::PublicGoodsBps)
-                .unwrap_or(0);
-            let maybe_pg_addr: Option<Address> = env
-                .storage()
-                .instance()
-                .get(&DataKey::PublicGoodsAddress);
-            if public_goods_bps > 0 {
-                if let Some(pg_addr) = maybe_pg_addr {
-                    let public_goods_share =
-                        Self::mul_bps(platform_take, public_goods_bps as i128);
-                    let platform_remainder = platform_take - public_goods_share;
-                    if public_goods_share > 0 {
-                        token_client.transfer(
-                            &env.current_contract_address(),
-                            &pg_addr,
-                            &public_goods_share,
-                        );
-                    }
-                    if platform_remainder > 0 {
-                        token_client.transfer(
-                            &env.current_contract_address(),
-                            &platform,
-                            &platform_remainder,
-                        );
-                    }
-                } else {
-                    token_client.transfer(
-                        &env.current_contract_address(),
-                        &platform,
-                        &platform_take,
-                    );
-                }
-            } else {
-                token_client.transfer(
-                    &env.current_contract_address(),
-                    &platform,
-                    &platform_take,
-                );
-            }
-        }
-
-        env.storage()
-            .persistent()
-            .remove(&DataKey::PendingResolution(question_id));
-
-        Self::settle_question(&env, question_id, &key, &mut question, Status::Resolved);
-        QuestionResolved {
-            question_id,
-            worker_count: workers.len(),
-            fee,
-            total_slashed,
-            bond_forfeited: 0, // any challenger bond is returned, not forfeited
-        }
-        .publish(&env);
-        Ok(())
-    }
-
-    /// Permissionless: executes the pending resolution for `question_id` after
-    /// the dispute window has elapsed, provided dispute_resolve() has NOT been
-    /// called. Performs the same fee/credit/slash logic as resolve() using the
-    /// worker lists stored by resolve_challengeable().
-    ///
-    /// If a ChallengerBond was posted:
-    /// - resolution was disputed → bond returned to challenger;
-    /// - resolution was NOT disputed → bond forfeited to the platform.
-    ///
-    /// Returns Err(DisputeWindowNotElapsed) if called too early, or
-    /// Err(QuestionDisputed) if dispute_resolve() has already flagged it.
-    pub fn finalize_resolve(env: Env, question_id: u64) -> Result<(), ContractError> {
-        let pending_res: PendingResolution = env
-            .storage()
-            .persistent()
-            .get(&DataKey::PendingResolution(question_id))
-            .ok_or(ContractError::NoPendingResolution)?;
-
-        // Ledger == dispute_deadline is the dead ledger (see post_challenge_bond): finalize
-        // becomes valid only at deadline + 1.
-        if env.ledger().sequence() <= pending_res.dispute_deadline {
-            return Err(ContractError::DisputeWindowNotElapsed);
-        }
-
-        if pending_res.disputed {
-            return Err(ContractError::QuestionDisputed);
-        }
-
-        let key = DataKey::Question(question_id);
-        let mut question = Self::load_question(&env, question_id)?;
-        // question must be ResolvedPending — this is the only valid state
-        // that a resolve_challengeable() call can leave it in.
-        if question.status != Status::ResolvedPending {
-            return Err(ContractError::NoPendingResolution);
-        }
-
-        let platform: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Platform)
-            .ok_or(ContractError::NotInitialized)?;
-        let question_token = Self::question_token(&env, question_id)?;
-        let token_client = token::Client::new(&env, &question_token);
-
-        let workers = &pending_res.workers;
-        let losing_workers = &pending_res.losing_workers;
-
-        let (fee, total_slashed) = Self::settle_asset(
-            &env,
-            question_id,
-            &question_token,
-            question.amount,
-            workers,
-            losing_workers,
-            &platform,
-        )?;
-        for worker in workers.iter() {
-            Self::record_resolved_credit(&env, &worker);
-        }
-
-        // Settle any challenger bond: not disputed → forfeit to platform.
-        let bond_key = DataKey::ChallengerBond(question_id);
-        let maybe_bond: Option<ChallengerBondEntry> = env
-            .storage()
-            .persistent()
-            .get(&bond_key);
-        let mut forfeited_bond: i128 = 0;
-        if let Some(bond) = maybe_bond {
-            forfeited_bond = bond.amount;
-            env.storage().persistent().remove(&bond_key);
-            ChallengeBondSettled {
-                question_id,
-                challenger: bond.challenger,
-                amount: bond.amount,
-                returned: false,
-            }
-            .publish(&env);
-            Self::route_platform_take(&env, &token_client, &platform, forfeited_bond);
-        }
-
-        // Clean up.
-        env.storage()
-            .persistent()
-            .remove(&DataKey::PendingResolution(question_id));
-
-        Self::settle_question(&env, question_id, &key, &mut question, Status::Resolved);
-        QuestionResolved {
-            question_id,
-            worker_count: workers.len(),
-            fee,
-            total_slashed,
-            bond_forfeited: forfeited_bond,
-        }
-        .publish(&env);
-        Ok(())
-    }
-
-    /// Returns the stored PendingResolution for `question_id`, or None if
-    /// none exists (question was never put through resolve_challengeable(),
-    /// or finalize_resolve() already cleaned it up).
-    pub fn get_pending_resolution(env: Env, question_id: u64) -> Option<PendingResolution> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::PendingResolution(question_id))
-    }
-
-    /// Returns the stored ChallengerBondEntry for `question_id`, or None.
-    pub fn get_challenger_bond(env: Env, question_id: u64) -> Option<ChallengerBondEntry> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::ChallengerBond(question_id))
-    }
 }
 
 #[cfg(test)]
@@ -4981,6 +4585,8 @@ mod test_dispute_finality;
 #[cfg(test)]
 mod test_median_consensus;
 #[cfg(test)]
+mod test_batch_regressions;
+#[cfg(test)]
 mod test_quorum_bounds;
 #[cfg(test)]
 mod test_dry_run_resolve;
@@ -5004,3 +4610,5 @@ mod test_bonded_challenger;
 mod test_rpc_chaos;
 #[cfg(test)]
 mod test_commit_reveal;
+#[cfg(test)]
+mod test_batch_samson_648;
