@@ -1418,7 +1418,7 @@ impl OracleEscrow {
 
         let token_addr = Self::token(&env)?;
         let updated = existing - amount;
-        Self::set_persistent(&env, &key, &updated);
+        Self::set_or_remove(&env, &key, &updated);
         Self::bump_instance(&env);
         token::Client::new(&env, &token_addr).transfer(
             &env.current_contract_address(),
@@ -1426,9 +1426,6 @@ impl OracleEscrow {
             &amount,
         );
 
-        let updated = existing - amount;
-        Self::set_or_remove(&env, &key, &updated);
-        Self::bump_instance(&env);
         PrepaidBalanceChanged {
             payer,
             token: token_addr,
@@ -1455,16 +1452,13 @@ impl OracleEscrow {
             return Err(ContractError::InsufficientBalance);
         }
         let updated = balance - amount;
-        Self::set_persistent(&env, &key, &updated);
+        Self::set_or_remove(&env, &key, &updated);
         Self::bump_instance(&env);
         token::Client::new(&env, &token).transfer(
             &env.current_contract_address(),
             &payer,
             &amount,
         );
-        let updated = balance - amount;
-        Self::set_or_remove(&env, &key, &updated);
-        Self::bump_instance(&env);
         PrepaidBalanceChanged {
             payer,
             token,
@@ -1618,7 +1612,15 @@ impl OracleEscrow {
         if amount > existing {
             return Err(ContractError::InsufficientBalance);
         }
-        Self::set_or_remove(env, &key, &(existing - amount));
+        let new_total = existing - amount;
+        Self::set_or_remove(env, &key, &new_total);
+        PrepaidBalanceChanged {
+            payer: payer.clone(),
+            token: token.clone(),
+            amount: -amount,
+            new_total,
+        }
+        .publish(env);
 
         Self::open_question(env, payer, question_id, amount, token, None, None)
     }
@@ -2190,18 +2192,19 @@ impl OracleEscrow {
         let token_addr = Self::token(&env)?;
         info.unbonding = 0;
         info.unbonding_release_at = 0;
-        Self::set_persistent(&env, &DataKey::Stake(worker.clone()), &info);
+        Self::set_or_remove(&env, &DataKey::Stake(worker.clone()), &info);
         Self::bump_instance(&env);
         token::Client::new(&env, &token_addr).transfer(
             &env.current_contract_address(),
             &worker,
             &amount,
         );
-
-        info.unbonding = 0;
-        info.unbonding_release_at = 0;
-        Self::set_or_remove(&env, &DataKey::Stake(worker), &info);
-        Self::bump_instance(&env);
+        UnstakeCompleted {
+            worker,
+            token: token_addr,
+            amount,
+        }
+        .publish(&env);
         Ok(amount)
     }
 
@@ -2435,16 +2438,13 @@ impl OracleEscrow {
             return Err(ContractError::InsufficientOwed);
         }
 
-        Self::set_persistent(env, &key, &(owed - amount));
+        Self::set_or_remove(env, &key, &(owed - amount));
         Self::bump_instance(env);
         token::Client::new(env, token).transfer(
             &env.current_contract_address(),
             recipient,
             &amount,
         );
-
-        Self::set_or_remove(env, &key, &(owed - amount));
-        Self::bump_instance(env);
         WorkerPaid {
             worker: worker.clone(),
             recipient: recipient.clone(),
@@ -3197,6 +3197,19 @@ impl OracleEscrow {
     /// last stroop. Returns (platform_take, slash_redist_per_worker,
     /// total_slashed); the caller credits each worker with
     /// `slash_redist_per_worker` on top of their base share.
+    /// #644: splits one loser's `slashed` amount across `n` winners.
+    /// SLASH_REDISTRIBUTE_BPS goes to the winners (integer-divided by `n`),
+    /// the rest plus the division remainder goes to the platform. Returns
+    /// (per-winner share, platform part). Shared by distribute_slashes()
+    /// and preview_resolve() so the preview rounds exactly like resolve().
+    fn split_slash(slashed: i128, n: i128) -> (i128, i128) {
+        let worker_portion = Self::mul_bps(slashed, SLASH_REDISTRIBUTE_BPS);
+        let platform_portion = slashed - worker_portion;
+        let redist_share = worker_portion / n;
+        let redist_dust = worker_portion - redist_share * n;
+        (redist_share, platform_portion + redist_dust)
+    }
+
     fn distribute_slashes(
         env: &Env,
         question_id: u64,
@@ -3211,21 +3224,12 @@ impl OracleEscrow {
         for loser in losing_workers.iter() {
             let slashed = Self::slash(env, question_token, &loser, slash_cap);
             if slashed > 0 {
-                // Split: worker_portion redistributed to winners,
-                // platform_portion retained by the platform.
-                let worker_portion = Self::mul_bps(slashed, SLASH_REDISTRIBUTE_BPS);
-                let platform_portion = slashed - worker_portion;
-                // Per-winner share of worker_portion; remainder to platform.
-                let redist_share = worker_portion / n;
-                let redist_dust = worker_portion - redist_share * n;
+                let (redist_share, platform_part) = Self::split_slash(slashed, n);
                 slash_redist_per_worker = slash_redist_per_worker
                     .checked_add(redist_share)
                     .ok_or(ContractError::ArithmeticOverflow)?;
                 platform_take = platform_take
-                    .checked_add(platform_portion)
-                    .ok_or(ContractError::ArithmeticOverflow)?;
-                platform_take = platform_take
-                    .checked_add(redist_dust)
+                    .checked_add(platform_part)
                     .ok_or(ContractError::ArithmeticOverflow)?;
                 total_slashed = total_slashed
                     .checked_add(slashed)
@@ -4160,20 +4164,23 @@ impl OracleEscrow {
 
         let slash_cap = amount * SLASH_CAP_BPS_OF_AMOUNT / BPS_DENOM;
         let question_token = Self::question_token(&env, question_id)?;
+        // #644: split each loser's slash separately, exactly as
+        // distribute_slashes() does, so per-loser rounding dust lands on the
+        // platform in the preview too.
         let mut total_slashed: i128 = 0;
+        let mut redist_share: i128 = 0;
+        let mut slash_platform: i128 = 0;
         for loser in losing_workers.iter() {
-            total_slashed += Self::preview_slash(&env, &question_token, &loser, slash_cap);
+            let slashed = Self::preview_slash(&env, &question_token, &loser, slash_cap);
+            if slashed > 0 {
+                let (share, platform_part) = Self::split_slash(slashed, n);
+                redist_share += share;
+                slash_platform += platform_part;
+                total_slashed += slashed;
+            }
         }
 
-        // Mirror the redistribution split from resolve(): SLASH_REDISTRIBUTE_BPS
-        // fraction of total_slashed goes to workers (split across n), the rest
-        // to the platform.
-        let worker_portion = Self::mul_bps(total_slashed, SLASH_REDISTRIBUTE_BPS);
-        let platform_portion = total_slashed - worker_portion;
-        let redist_share = worker_portion / n;
-        let redist_dust = worker_portion - redist_share * n;
-
-        let gross_platform_take = fee + dust + platform_portion + redist_dust;
+        let gross_platform_take = fee + dust + slash_platform;
         let public_goods_take = Self::get_public_goods_config(env.clone())
             .map(|(_, bps)| Self::mul_bps(gross_platform_take, bps as i128))
             .unwrap_or(0);
