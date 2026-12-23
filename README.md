@@ -533,3 +533,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-429 -->
 - #429: Make preview_resolve() round slash redistribution per loser like resolve()
+
+<!-- handsoff-issue-394 -->
+- #394: Dockerfile's pinned base-image digest is malformed/fake — docker build will fail outright, breaking the entire reproducible-build promise
