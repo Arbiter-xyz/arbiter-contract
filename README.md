@@ -539,3 +539,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-625 -->
 - #625: ContractError: code 406 used twice, dead #125 variants back (regression of #483)
+
+<!-- handsoff-issue-626 -->
+- #626: Two type errors block the build: settle_asset() platform arg and migrate_balances() *token
