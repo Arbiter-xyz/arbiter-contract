@@ -27,7 +27,11 @@
 //! is in place, the beneficiary calls [`FeeVesting::claim_vested`] (or
 //! [`FeeVesting::claim_vested_as`]) to withdraw the unlocked portion.
 //! Stray tokens sent by mistake can be recovered by the admin via
-//! [`FeeVesting::rescue_token`]; the vesting token itself cannot be swept.
+//! [`FeeVesting::rescue_token`]. For the vesting token only the surplus
+//! above the outstanding obligation (`total - claimed`) can be rescued, so
+//! over-funding or fees that keep arriving after `total` is reached are
+//! never permanently locked, while the beneficiary's schedule stays fully
+//! backed.
 
 use soroban_sdk::{contract, contractimpl, contracterror, contractevent, contracttype, token, Address, Env};
 
@@ -35,11 +39,16 @@ use soroban_sdk::{contract, contractimpl, contracterror, contractevent, contract
 #[contracterror]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VestingError {
+    /// Retained for ABI stability; no longer returned. Setup moved to
+    /// `__constructor`, which the host runs exactly once (#492). Error codes
+    /// are frozen, so this variant keeps its discriminant.
     AlreadyInitialized = 1,
     InvalidSchedule = 2,
     InvalidTotal = 3,
     NothingToClaim = 4,
     NotBeneficiary = 5,
+    /// Retained for ABI stability; no longer returned. `rescue_token()` now
+    /// sweeps only the vesting-token surplus above `total - claimed` (#660).
     CannotRescueVestingToken = 6,
     NothingToRescue = 7,
     NotInitialized = 8,
@@ -55,9 +64,10 @@ pub enum VestingError {
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
-    /// Address allowed to call `set_beneficiary()`. Set once at `initialize()`.
-    /// `initialize()` panics on a second call regardless of caller, so this key
-    /// does **not** grant the power to re-initialize the vesting schedule.
+    /// Admin address, set once by `__constructor`. May call
+    /// `set_beneficiary()` and `rescue_token()`. The constructor runs exactly
+    /// once at deploy time, so this key does **not** grant the power to
+    /// re-configure the vesting schedule.
     Admin,
     /// Address that receives unlocked fee revenue (DAO treasury / multisig).
     Beneficiary,
@@ -108,6 +118,24 @@ pub struct VestedClaimed {
     pub amount: i128,
 }
 
+/// `beneficiary_changed` data: previous and new beneficiary.
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeneficiaryChanged {
+    pub old: Address,
+    pub new: Address,
+}
+
+/// `token_rescued` topics: token; data: recipient and amount transferred.
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenRescued {
+    #[topic]
+    pub token: Address,
+    pub to: Address,
+    pub amount: i128,
+}
+
 #[contract]
 pub struct FeeVesting;
 
@@ -154,7 +182,14 @@ impl FeeVesting {
         env.storage().instance().set(&DataKey::End, &end);
         env.storage().instance().set(&DataKey::Total, &total);
         env.storage().instance().set(&DataKey::Claimed, &0i128);
+        bump_instance(&env);
         Ok(())
+    }
+
+    /// Permissionless keep-alive: re-extends the instance (and code) TTL so
+    /// a rarely-claimed schedule does not archive between claims.
+    pub fn touch(env: Env) {
+        bump_instance(&env);
     }
 
     /// Rotate the beneficiary that receives unlocked fee revenue.
@@ -162,6 +197,12 @@ impl FeeVesting {
     /// Only the admin may call this. The vesting schedule, token, and
     /// already-claimed amount are untouched, so a key rotation or treasury
     /// migration does not disturb the unlock curve.
+    ///
+    /// # Authorization
+    ///
+    /// Requires the auth of the admin **and** `new_beneficiary` (parity with
+    /// `__constructor`), so a typo cannot redirect vesting to an address
+    /// nobody controls. Emits `BeneficiaryChanged { old, new }`.
     pub fn set_beneficiary(env: Env, new_beneficiary: Address) -> Result<(), VestingError> {
         let admin: Address = env
             .storage()
@@ -169,10 +210,24 @@ impl FeeVesting {
             .get(&DataKey::Admin)
             .ok_or(VestingError::NotInitialized)?;
         admin.require_auth();
+        new_beneficiary.require_auth();
 
+        let old: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Beneficiary)
+            .ok_or(VestingError::NotInitialized)?;
         env.storage()
             .instance()
             .set(&DataKey::Beneficiary, &new_beneficiary);
+
+        if old != new_beneficiary {
+            BeneficiaryChanged {
+                old,
+                new: new_beneficiary,
+            }
+            .publish(&env);
+        }
         Ok(())
     }
 
@@ -260,6 +315,7 @@ impl FeeVesting {
         env.storage()
             .instance()
             .set(&DataKey::Claimed, &(claimed + amount));
+        bump_instance(&env);
 
         token::Client::new(&env, &token).transfer(
             &env.current_contract_address(),
@@ -294,33 +350,74 @@ impl FeeVesting {
 
     /// Admin-only rescue of stray tokens sent to the contract address.
     ///
-    /// Transfers the full balance of `token` held by this contract to `to`.
-    /// The vesting token itself cannot be swept: its balance backs the
-    /// outstanding (unclaimed) vesting obligation, so rescuing it would
-    /// strand the beneficiary. Use `claim_vested` for the vesting token.
+    /// For any token other than the vesting token, transfers the full
+    /// balance held by this contract to `to`.
+    ///
+    /// For the vesting token, only the surplus above the outstanding
+    /// obligation is transferred: `balance - (total - claimed)`. The amount
+    /// backing the unclaimed schedule is never touched, so the beneficiary
+    /// can still claim the full `total`. Returns `NothingToRescue` when there
+    /// is no surplus. `CannotRescueVestingToken` is retained for ABI
+    /// stability but no longer returned.
+    ///
+    /// Emits `TokenRescued { token, to, amount }`.
     pub fn rescue_token(env: Env, token: Address, to: Address) -> Result<i128, VestingError> {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(VestingError::NotInitialized)?;
         admin.require_auth();
 
         let vesting_token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
-        if token == vesting_token {
-            return Err(VestingError::CannotRescueVestingToken);
-        }
 
         let client = token::Client::new(&env, &token);
         let balance = client.balance(&env.current_contract_address());
-        if balance <= 0 {
+
+        let amount = if token == vesting_token {
+            let total: i128 = env.storage().instance().get(&DataKey::Total).unwrap();
+            let claimed: i128 = env
+                .storage()
+                .instance()
+                .get(&DataKey::Claimed)
+                .unwrap_or(0);
+            let outstanding = total - claimed;
+            balance - outstanding
+        } else {
+            balance
+        };
+        if amount <= 0 {
             return Err(VestingError::NothingToRescue);
         }
 
-        client.transfer(&env.current_contract_address(), &to, &balance);
+        client.transfer(&env.current_contract_address(), &to, &amount);
 
-        Ok(balance)
+        TokenRescued {
+            token,
+            to,
+            amount,
+        }
+        .publish(&env);
+
+        Ok(amount)
     }
 }
 
 /// Multiply two non-negative i128 values into a 256-bit result represented as
 /// `(hi, lo)` 128-bit halves. Used only when `checked_mul` overflows.
+/// One day of ledgers at ~5 s/ledger.
+const DAY_LEDGERS: u32 = 17_280;
+/// Instance (and code) TTL target (~29 days), re-extended once it drops a
+/// day below that — the same target as the main contract's bump_instance().
+pub const INSTANCE_TTL_EXTEND_TO: u32 = 500_000;
+pub const INSTANCE_TTL_THRESHOLD: u32 = INSTANCE_TTL_EXTEND_TO - DAY_LEDGERS;
+
+fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
+
 fn mul_wide(a: i128, b: i128) -> (u128, u128) {
     let a = a as u128;
     let b = b as u128;
@@ -379,3 +476,5 @@ fn div_wide_by_i128((hi, lo): (u128, u128), divisor: i128) -> i128 {
 }
 
 mod test;
+#[cfg(test)]
+mod test_ttl;
