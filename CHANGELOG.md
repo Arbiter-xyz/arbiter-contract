@@ -71,6 +71,13 @@ actually matches this tag's source, rather than trusting the tag name alone.
   `platform_take` is net of that share, so the preview matches the actual
   platform/public-goods transfers made by `resolve()` when
   `set_public_goods_config()` is active (#430).
+- Added owed-collateral locking (#92): `lock_owed(worker, amount)` locks a
+  worker's accrued `Owed` balance as collateral, `release_owed(worker, amount)`
+  releases it back, `get_locked_owed(worker)` reads the locked amount, and
+  `set_lending_authority(authority)` (admin-only) configures the address
+  permitted to lock/release on a worker's behalf. New `OwedLocked` and
+  `OwedReleased` events, plus four new `ContractError` variants for the
+  locking paths.
 
 ## [0.4.0] — allowlisted multi-asset settlement and delayed admin rotation
 

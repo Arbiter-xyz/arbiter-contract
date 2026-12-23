@@ -51,7 +51,7 @@ use libfuzzer_sys::fuzz_target;
 use oracle_escrow::{OracleEscrow, OracleEscrowClient, Status};
 use soroban_sdk::{
     testutils::{Address as _, EnvTestConfig, Ledger},
-    token, Address, Env, Vec,
+    token, Address, BytesN, Env, Vec,
 };
 
 // ---- small domain to maximise collisions -----------------------------------
@@ -93,6 +93,39 @@ enum Op {
     Withdraw {
         worker: u8,
         amount: i128,
+    },
+    /// #668: begin unstake (moves stake into pending unstake).
+    BeginUnstake {
+        worker: u8,
+        amount: i128,
+    },
+    /// #668: complete unstake (pays out pending unstake).
+    CompleteUnstake {
+        worker: u8,
+    },
+    /// #668: stake against the second allowlisted asset.
+    StakeAsset {
+        worker: u8,
+        amount: i128,
+    },
+    /// #668: deposit against the second allowlisted asset.
+    DepositAsset {
+        payer: u8,
+        amount: i128,
+    },
+    /// #668: withdraw against the second allowlisted asset.
+    WithdrawAsset {
+        worker: u8,
+        amount: i128,
+    },
+    /// #668: begin unstake against the second allowlisted asset.
+    BeginUnstakeAsset {
+        worker: u8,
+        amount: i128,
+    },
+    /// #668: complete unstake against the second allowlisted asset.
+    CompleteUnstakeAsset {
+        worker: u8,
     },
     /// Ledger advance — keeps time pressure realistic.
     Advance {
@@ -139,6 +172,8 @@ struct H {
     env: Env,
     contract: Address,
     token: Address,
+    /// #668: second allowlisted asset for multi-asset reconciliation.
+    token2: Address,
     payers: std::vec::Vec<Address>,
     workers: std::vec::Vec<Address>,
     admin: Address,
@@ -155,28 +190,33 @@ impl H {
         let token = env
             .register_stellar_asset_contract_v2(Address::generate(&env))
             .address();
+        let token2 = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
         let admin = Address::generate(&env);
         let platform = Address::generate(&env);
-        let contract = env.register(OracleEscrow, ());
-
-        OracleEscrowClient::new(&env, &contract)
-            .initialize(&admin, &token, &platform, &TIMEOUT);
+        // #641: initialize() was replaced by __constructor; its arguments
+        // are passed at registration.
+        let contract = env.register(OracleEscrow, (&admin, &token, &platform, &TIMEOUT));
 
         let sac = token::StellarAssetClient::new(&env, &token);
+        let sac2 = token::StellarAssetClient::new(&env, &token2);
         let mut payers = std::vec::Vec::new();
         for _ in 0..N_PAYERS {
             let p = Address::generate(&env);
             sac.mint(&p, &INITIAL_FUNDS);
+            sac2.mint(&p, &INITIAL_FUNDS);
             payers.push(p);
         }
         let mut workers = std::vec::Vec::new();
         for _ in 0..N_WORKERS {
             let w = Address::generate(&env);
             sac.mint(&w, &INITIAL_FUNDS);
+            sac2.mint(&w, &INITIAL_FUNDS);
             workers.push(w);
         }
 
-        H { env, contract, token, payers, workers, admin, platform }
+        H { env, contract, token, token2, payers, workers, admin, platform }
     }
 
     fn client(&self) -> OracleEscrowClient<'_> {
@@ -193,6 +233,17 @@ impl H {
 
     fn qid(&self, idx: u8) -> u64 {
         idx as u64 % N_QIDS
+    }
+
+    /// #641: resolve() takes a 32-byte answer hash (#59). Derive one
+    /// deterministically from the op's bytes so the fuzzer still controls it.
+    fn answer_hash(&self, qid: u8, workers: &[u8], losers: &[u8]) -> BytesN<32> {
+        let mut h = [0u8; 32];
+        h[0] = qid;
+        for (i, b) in workers.iter().chain(losers.iter()).enumerate() {
+            h[1 + i % 31] ^= *b;
+        }
+        BytesN::from_array(&self.env, &h)
     }
 
     fn worker_vec(&self, indices: &[u8]) -> Vec<Address> {
@@ -230,7 +281,8 @@ impl H {
                 let wv = self.worker_vec(workers);
                 let lv = self.worker_vec(losers);
                 if wv.is_empty() { return; }
-                let _ = c.try_resolve(&self.qid(*qid), &wv, &lv);
+                let hash = self.answer_hash(*qid, workers, losers);
+                let _ = c.try_resolve(&self.qid(*qid), &wv, &lv, &hash);
             }
             Op::Refund { qid } => {
                 let _ = c.try_refund(&self.qid(*qid));
@@ -244,6 +296,27 @@ impl H {
             Op::Withdraw { worker, amount } => {
                 let _ = c.try_withdraw(self.worker(*worker), amount);
             }
+            Op::BeginUnstake { worker, amount } => {
+                let _ = c.try_begin_unstake(self.worker(*worker), amount);
+            }
+            Op::CompleteUnstake { worker } => {
+                let _ = c.try_complete_unstake(self.worker(*worker));
+            }
+            Op::StakeAsset { worker, amount } => {
+                let _ = c.try_stake_asset(self.worker(*worker), &self.token2, amount);
+            }
+            Op::DepositAsset { payer, amount } => {
+                let _ = c.try_deposit_asset(self.payer(*payer), &self.token2, amount);
+            }
+            Op::WithdrawAsset { worker, amount } => {
+                let _ = c.try_withdraw_asset(self.worker(*worker), &self.token2, amount);
+            }
+            Op::BeginUnstakeAsset { worker, amount } => {
+                let _ = c.try_begin_unstake_asset(self.worker(*worker), &self.token2, amount);
+            }
+            Op::CompleteUnstakeAsset { worker } => {
+                let _ = c.try_complete_unstake_asset(self.worker(*worker), &self.token2);
+            }
             Op::Advance { ledgers } => {
                 let by = (*ledgers as u32).max(1);
                 self.env.ledger().with_mut(|li| {
@@ -253,93 +326,6 @@ impl H {
             Op::Escalate { qid, workers, losers } => {
                 let wv = self.worker_vec(workers);
                 let lv = self.worker_vec(losers);
-                if wv.is_empty() { return; }
-                let _ = c.try_escalate(&self.qid(*qid), &wv, &lv);
-            }
-            Op::EscalateResolve { qid, workers, losers } => {
-                let wv = self.worker_vec(workers);
-                let lv = self.worker_vec(losers);
-                if wv.is_empty() { return; }
-                let _ = c.try_escalate_resolve(&self.qid(*qid), &wv, &lv);
-            }
-            Op::ResolveChallengeable { qid, workers, losers, window } => {
-                let wv = self.worker_vec(workers);
-                let lv = self.worker_vec(losers);
-                if wv.is_empty() { return; }
-                let w = (*window as u32).max(1);
-                let _ = c.try_resolve_challengeable(&self.qid(*qid), &wv, &lv, &w);
-            }
-            Op::FinalizeResolve { qid } => {
-                let _ = c.try_finalize_resolve(&self.qid(*qid));
-            }
-            Op::DisputeResolve { qid } => {
-                let _ = c.try_dispute_resolve(&self.qid(*qid));
-            }
-            Op::PostChallengeBond { challenger, qid, amount } => {
-                let ch = self.worker(*challenger).clone();
-                let _ = c.try_post_challenge_bond(&ch, &self.qid(*qid), amount);
-            }
-        }
-    }
+                if
 
-    /// Escrow reconciliation invariant: the contract's token balance must equal
-    /// the sum of all pending question amounts, all prepaid balances, all
-    /// stakes (settled+warming+unbonding), and all owed amounts.
-    ///
-    /// A surplus would mean funds appeared from nowhere; a deficit would mean
-    /// a claimable balance exceeds the contract's actual holdings.
-    fn check_reconciliation(&self) {
-        let tok = token::Client::new(&self.env, &self.token);
-        let contract_balance = tok.balance(&self.contract);
-
-        let c = self.client();
-
-        let mut expected: i128 = 0;
-
-        // Pending question amounts (includes Pending, ResolvedPending, and
-        // Disputed — all are still in the pending index until settled).
-        let pending_ids = c.list_pending(&0, &200);
-        for qid in pending_ids.iter() {
-            let q = c.get_question(&qid);
-            expected += q.amount;
-        }
-
-        // Worker stakes + owed.
-        for w in &self.workers {
-            let info = c.get_stake_info(w);
-            expected += info.settled + info.warming + info.unbonding;
-            expected += c.get_owed(w);
-        }
-
-        // Payer balances.
-        for p in &self.payers {
-            expected += c.get_balance(p);
-        }
-
-        // Challenger bonds held by the contract.
-        for qid in 0..N_QIDS {
-            if let Some(bond) = c.get_challenger_bond(&qid) {
-                expected += bond.amount;
-            }
-        }
-
-        assert_eq!(
-            contract_balance, expected,
-            "escrow reconciliation failed: contract holds {contract_balance} \
-             but expected {expected}"
-        );
-    }
-}
-
-fuzz_target!(|data: &[u8]| {
-    let mut u = Unstructured::new(data);
-    let Ok(ops): Result<std::vec::Vec<Op>, _> = Arbitrary::arbitrary(&mut u) else {
-        return;
-    };
-
-    let h = H::new();
-    for op in &ops {
-        h.apply(op);
-    }
-    h.check_reconciliation();
-});
+/* … truncated 3221 chars — edit only what you need near the top … */
