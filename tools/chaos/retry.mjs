@@ -172,9 +172,9 @@ export function checkRetrySpec(log, { attempts, baseDelayMs, timeoutMs, jitterMs
     if (recs.some((r, i) => r.ok && i < recs.length - 1)) {
       violations.push({ call: id, label, kind: "retried-after-success" });
     }
-    // The first attempt's error was classified nonRetryable — the retry layer
-    // must throw immediately without further attempts.
-    if (recs.length > 1 && recs[0].nonRetryable) {
+    // Any attempt except the last was classified nonRetryable — the retry
+    // layer must throw immediately without further attempts.
+    if (recs.slice(0, -1).some((r) => r.nonRetryable)) {
       violations.push({ call: id, label, kind: "retried-after-nonRetryable", attempts: recs.length });
     }
   }
