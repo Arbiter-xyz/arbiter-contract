@@ -367,9 +367,12 @@ pub enum DataKey {
     /// forfeits it to the platform (challenge was spurious — the window
     /// elapsed with no dispute flag, or the challenge was overruled).
     ChallengerBond(u64),
-    /// #105 delegated resolver: an optional Address that is allowed to call
-    /// resolve() in place of the admin. Absent (storage key not present)
-    /// means no resolver has been set and only the admin may call resolve().
+    /// #105 delegated resolver: an optional Address that, when set, is the
+    /// ONLY address whose auth resolve() accepts (#639): the admin's
+    /// signature is not accepted while a resolver is set; the admin must
+    /// first clear or rotate it via set_resolver(). Absent (storage key not
+    /// present) means no resolver has been set and only the admin may call
+    /// resolve().
     /// Stored in instance storage alongside Admin so a single bump_instance()
     /// extends both. Set (and cleared) exclusively via set_resolver(), which
     /// is admin-gated. Does NOT grant access to refund(), charge(),
@@ -1677,7 +1680,7 @@ impl OracleEscrow {
         losing_workers: Vec<Address>,
         answer_hash: BytesN<32>,
     ) -> Result<(), ContractError> {
-        Self::require_resolver_or_admin(&env)?;
+        Self::require_resolver_else_admin(&env)?;
         Self::settle_resolution(&env, question_id, workers, losing_workers, Some(answer_hash))
     }
 
@@ -2674,6 +2677,11 @@ impl OracleEscrow {
     /// settlement on a narrower, lower-value key than the one controlling
     /// fund recovery and admin succession.
     ///
+    /// While a resolver is set, resolve() requires the resolver's auth only;
+    /// the admin's auth is NOT accepted for resolve() (#639). If the resolver
+    /// key is lost, the admin recovers by calling `set_resolver(None)` (or
+    /// rotating to a new key), which only needs the admin's auth.
+    ///
     /// Calling with `Some(resolver)` is idempotent: a second call replaces
     /// the previous delegate. Calling with `None` revokes the delegation;
     /// after revocation only the admin may call resolve() again.
@@ -3533,14 +3541,15 @@ impl OracleEscrow {
     ///
     /// Check order:
     /// 1. If a resolver is set (`DataKey::Resolver` present), require that
-    ///    address's auth.  The admin is NOT required — the resolver alone is
-    ///    sufficient.
+    ///    address's auth.  The admin is NOT required and NOT accepted — the
+    ///    resolver alone gates resolve() (#639: "resolver, else admin", not
+    ///    "either").
     /// 2. If no resolver is set, fall back to requiring the admin's auth,
     ///    exactly as `require_admin()` does.
     ///
     /// The resolver has no authority over any other admin-gated function;
     /// this helper is only called from `resolve()`.
-    fn require_resolver_or_admin(env: &Env) -> Result<(), ContractError> {
+    fn require_resolver_else_admin(env: &Env) -> Result<(), ContractError> {
         // NotInitialized guard: Admin must exist for the contract to be live.
         let _admin: Address = env
             .storage()
@@ -4060,7 +4069,10 @@ impl OracleEscrow {
     /// `max = u32::MAX` to effectively clear the bounds back to unbounded.
     pub fn set_quorum_bounds(env: Env, min: u32, max: u32) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
-        if min > max {
+        // #636: a min above the fixed MAX_QUORUM_SIZE cap would make every
+        // settlement path fail (quorums small enough to pass QuorumTooLarge
+        // would be below min), so reject it up front.
+        if min > max || min > MAX_QUORUM_SIZE {
             return Err(ContractError::InvalidAmount);
         }
         let (old_min, old_max) = Self::get_quorum_bounds(env.clone());
@@ -4276,10 +4288,9 @@ impl OracleEscrow {
         if threshold < 0 {
             return Err(ContractError::InvalidAmount);
         }
-        env.storage()
-            .persistent()
-            .set(&DataKey::TopUpThreshold(payer.clone()), &threshold);
-        Self::extend_persistent(&env, &DataKey::TopUpThreshold(payer.clone()));
+        // #645: 0 clears the threshold by removing the entry, so it stops
+        // paying rent; get_top_up_threshold() already defaults to 0.
+        Self::set_or_remove(&env, &DataKey::TopUpThreshold(payer.clone()), &threshold);
 
         Self::bump_instance(&env);
         TopUpThresholdSet { payer, threshold }.publish(&env);

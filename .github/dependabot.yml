@@ -1,0 +1,52 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    ignore:
+      - dependency-name: "soroban-sdk"
+        update-types:
+          - "version-update:semver-major"
+
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "weekly"
+    ignore:
+      - dependency-name: "soroban-sdk"
+        update-types:
+          - "version-update:semver-major"
+
+  - package-ecosystem: "cargo"
+    directory: "/sim/incentive"
+    schedule:
+      interval: "weekly"
+    ignore:
+      - dependency-name: "soroban-sdk"
+        update-types:
+          - "version-update:semver-major"
+
+  - package-ecosystem: "npm"
+    directory: "/tools/chaos"
+    schedule:
+      interval: "monthly"
+
+  - package-ecosystem: "npm"
+    directory: "/tools/load"
+    schedule:
+      interval: "monthly"
+
+  - package-ecosystem: "npm"
+    directory: "/tools/shadow"
+    schedule:
+      interval: "monthly"

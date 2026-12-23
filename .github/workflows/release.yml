@@ -74,10 +74,15 @@ jobs:
             ${{ steps.hash.outputs.wasm_path }}
             ${{ steps.hash.outputs.wasm_path }}.sha256
           if-no-files-found: error
-          retention-days: 90
+
 
   verify-hash:
     name: Verify deployed WASM hash
+    # Manual only (#643): a tag for new code can never match what is already
+    # deployed, so this check cannot gate publishing the artifact you are about
+    # to deploy. Run it via workflow_dispatch after deploying; it still fails
+    # loudly on any mismatch.
+    if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -132,7 +137,8 @@ jobs:
     name: Attach WASM to GitHub Release
     # Only runs on tag pushes — not on workflow_dispatch verification runs.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [build, verify-hash]
+    # Depends only on build (#643); verify-hash runs manually post-deploy.
+    needs: [build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
