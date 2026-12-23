@@ -536,3 +536,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-398 -->
 - #398: shadow.mjs's shadowInvoke() never extracts a contract error code for a FAILED on-chain tx — every real divergence from an actual failed replay is reported as generic "tx-fa
+
+<!-- handsoff-issue-399 -->
+- #399: shadow.mjs's sameReturn() treats 'either side's return value is falsy' as a match — can silently mask a real divergence where shadow wrongly returns nothing
