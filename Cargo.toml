@@ -28,6 +28,7 @@ doctest = false
 soroban-sdk = { workspace = true }
 
 [dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde_json = "1"
 soroban-sdk = { workspace = true, features = ["testutils"] }

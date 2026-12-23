@@ -63,15 +63,6 @@ jobs:
           echo "Local WASM sha256: $HASH"
           sha256sum "$WASM" > "${WASM}.sha256"
 
-      - name: Upload WASM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: contract-wasm
-          path: |
-            ${{ steps.hash.outputs.wasm_path }}
-            ${{ steps.hash.outputs.wasm_path }}.sha256
-          retention-days: 90
-
       - name: Upload WASM and hash as workflow artifact
         # Saves the bytecode and sidecar .sha256 file so the verify-hash job
         # and any downstream release step can retrieve them without re-building

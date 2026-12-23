@@ -45,6 +45,7 @@ README used to carry are no longer in it.)
 | 8 | Schema hash / category counts (`1d69e7a`) | `Question` gained `schema_hash`, but storage kept the frozen `StoredQuestion` + `+QuestionSchemaHash(u64)`; `+CategoryCount(Symbol)` | A for storage, C for `Question` return shape |
 | 9 | Circuit breaker + health view (#109/#110, this PR) | `+Paused`, `+OpenQuestionCount`, `+TotalOpenedCount`, `+TotalResolvedCount`, `+TotalRefundedCount` (instance); `+set_paused`, `+is_paused`, `+get_health`; `+ContractPaused = 403`; `+PausedChanged` event | A |
 | 10 | `ContractPaused` code correction (#427) | This table and `docs/circuit-breaker.md` previously recorded `ContractPaused = 400`, but `400` is `NoUnanimousConsensus` (per `src/lib.rs` and `CHANGELOG.md`) and `ContractPaused` is `403`. Code is canonical; docs corrected. Release note: clients matching `400` as "paused" must match `403` instead; `400` means only `NoUnanimousConsensus`. | **D** (docs) |
+| 11 | Bucket-preserving balance migration (#635) | `import_balances(source, token, address, stake_amount: i128, owed, balance)` → `import_balances(source, token, address, stake: StakeInfo, owed, balance)`. The target now merges settled / warming tranches / unbonding separately instead of crediting the total as settled. Source and target must both run this version. | **C** |
 
 Deployment history: every release up to v0.3.0 shipped as a **fresh
 deployment**, because the contract had no way to replace its own code. Since

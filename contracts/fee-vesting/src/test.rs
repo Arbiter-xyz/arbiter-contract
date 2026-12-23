@@ -1,10 +1,12 @@
 #![cfg(test)]
 
+extern crate std;
+
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
+    testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, Env,
+    Address, Env, IntoVal, Map, Symbol, Val,
 };
 
 fn setup(
@@ -26,9 +28,10 @@ fn setup(
     let asset = StellarAssetClient::new(env, &token);
     asset.mint(&admin, &total);
 
-    let contract_id = env.register(FeeVesting, ());
-    let client = FeeVestingClient::new(env, &contract_id);
-    client.initialize(&admin, &beneficiary, &token, &start, &cliff, &end, &total);
+    let contract_id = env.register(
+        FeeVesting,
+        (&admin, &beneficiary, &token, start, cliff, end, total),
+    );
 
     // Fund the vesting contract with the total amount.
     TokenClient::new(env, &token).transfer(&admin, &contract_id, &total);
@@ -130,22 +133,16 @@ fn initialize_requires_admin_auth() {
         .register_stellar_asset_contract_v2(admin.clone())
         .address();
 
-    let contract_id = env.register(FeeVesting, ());
-    let client = FeeVestingClient::new(&env, &contract_id);
-
-    // Without mocking auth, a caller that is not the admin must be rejected
-    // by the `admin.require_auth()` gate in `initialize()`, preventing a
-    // front-runner from initializing with attacker-controlled parameters.
+    // Without mocking auth, the `admin.require_auth()` gate in
+    // `__constructor` must reject deployment, preventing a front-runner from
+    // configuring the contract with attacker-controlled parameters.
     env.set_auths(&[]);
-    let result = client.try_initialize(
-        &admin,
-        &beneficiary,
-        &token,
-        &1_000,
-        &500,
-        &1_000,
-        &10_000,
-    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.register(
+            FeeVesting,
+            (&admin, &beneficiary, &token, 500u64, 1_000u64, 1_000u64, 10_000i128),
+        )
+    }));
     assert!(result.is_err());
 }
 
@@ -160,18 +157,12 @@ fn zero_total_schedule_is_rejected() {
         .register_stellar_asset_contract_v2(admin.clone())
         .address();
 
-    let contract_id = env.register(FeeVesting, ());
-    let client = FeeVestingClient::new(&env, &contract_id);
-
-    let result = client.try_initialize(
-        &admin,
-        &beneficiary,
-        &token,
-        &1_000,
-        &500,
-        &1_000,
-        &0,
-    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.register(
+            FeeVesting,
+            (&admin, &beneficiary, &token, 500u64, 1_000u64, 1_000u64, 0i128),
+        )
+    }));
     assert!(result.is_err());
 }
 
@@ -230,7 +221,8 @@ fn rescue_stray_token_transfers_balance_to_admin() {
 #[test]
 #[should_panic]
 fn rescue_reverts_when_targeting_the_vesting_token() {
-    // The rescue path must never be able to drain the vesting token balance.
+    // Exactly funded (no surplus): the rescue path must never be able to
+    // drain the balance that backs the schedule.
     let env = Env::default();
     let (contract_id, _beneficiary, token) = setup(&env, 500, 1_000, 1_000, 10_000);
     let client = FeeVestingClient::new(&env, &contract_id);
@@ -370,4 +362,152 @@ fn vesting_with_very_short_duration() {
     // Claim should transfer full amount.
     client.claim_vested();
     assert_eq!(TokenClient::new(&env, &token).balance(&beneficiary), 1_000);
+}
+
+fn setup_with_admin(
+    env: &Env,
+    start: u64,
+    cliff: u64,
+    end: u64,
+    total: i128,
+) -> (Address, Address, Address, Address) {
+    env.mock_all_auths();
+    let admin = Address::generate(env);
+    let beneficiary = Address::generate(env);
+    let token_admin = Address::generate(env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    StellarAssetClient::new(env, &token).mint(&admin, &total);
+    let contract_id = env.register(
+        FeeVesting,
+        (&admin, &beneficiary, &token, start, cliff, end, total),
+    );
+    TokenClient::new(env, &token).transfer(&admin, &contract_id, &total);
+    (contract_id, admin, beneficiary, token)
+}
+
+// #658: set_beneficiary requires the new beneficiary's own auth.
+#[test]
+fn set_beneficiary_fails_without_new_beneficiary_auth() {
+    let env = Env::default();
+    let (contract_id, admin, beneficiary, _token) = setup_with_admin(&env, 100, 200, 400, 1_000);
+    let client = FeeVestingClient::new(&env, &contract_id);
+    let new_beneficiary = Address::generate(&env);
+
+    env.set_auths(&[]);
+    // Only the admin signs.
+    let result = client
+        .mock_auths(&[MockAuth {
+            address: &admin,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "set_beneficiary",
+                args: (&new_beneficiary,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_set_beneficiary(&new_beneficiary);
+    assert!(result.is_err());
+    assert_eq!(client.beneficiary(), beneficiary);
+
+    // Admin and new beneficiary both sign.
+    client
+        .mock_auths(&[
+            MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "set_beneficiary",
+                    args: (&new_beneficiary,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            },
+            MockAuth {
+                address: &new_beneficiary,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "set_beneficiary",
+                    args: (&new_beneficiary,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            },
+        ])
+        .set_beneficiary(&new_beneficiary);
+    assert_eq!(client.beneficiary(), new_beneficiary);
+}
+
+// #658: set_beneficiary emits BeneficiaryChanged { old, new }.
+#[test]
+fn set_beneficiary_emits_event() {
+    let env = Env::default();
+    let (contract_id, _admin, beneficiary, _token) = setup_with_admin(&env, 100, 200, 400, 1_000);
+    let client = FeeVestingClient::new(&env, &contract_id);
+    let new_beneficiary = Address::generate(&env);
+
+    client.set_beneficiary(&new_beneficiary);
+    let (emitter, topics, data) = env.events().all().last().unwrap();
+    assert_eq!(emitter, contract_id);
+    let topic: Symbol = topics.get(0).unwrap().into_val(&env);
+    assert_eq!(topic, Symbol::new(&env, "beneficiary_changed"));
+    let data: Map<Symbol, Val> = data.into_val(&env);
+    let old: Address = data.get(Symbol::new(&env, "old")).unwrap().into_val(&env);
+    let new: Address = data.get(Symbol::new(&env, "new")).unwrap().into_val(&env);
+    assert_eq!((old, new), (beneficiary, new_beneficiary));
+}
+
+// #658: rescue_token emits TokenRescued { token, to, amount }.
+#[test]
+fn rescue_token_emits_event() {
+    let env = Env::default();
+    let (contract_id, _admin, _beneficiary, _token) = setup_with_admin(&env, 100, 200, 400, 1_000);
+    let client = FeeVestingClient::new(&env, &contract_id);
+    let stray = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    StellarAssetClient::new(&env, &stray).mint(&contract_id, &77);
+    let to = Address::generate(&env);
+
+    client.rescue_token(&stray, &to);
+    let (emitter, topics, data) = env.events().all().last().unwrap();
+    assert_eq!(emitter, contract_id);
+    let topic: Symbol = topics.get(0).unwrap().into_val(&env);
+    assert_eq!(topic, Symbol::new(&env, "token_rescued"));
+    let topic_token: Address = topics.get(1).unwrap().into_val(&env);
+    assert_eq!(topic_token, stray);
+    let data: Map<Symbol, Val> = data.into_val(&env);
+    let got_to: Address = data.get(Symbol::new(&env, "to")).unwrap().into_val(&env);
+    let amount: i128 = data.get(Symbol::new(&env, "amount")).unwrap().into_val(&env);
+    assert_eq!((got_to, amount), (to, 77));
+}
+
+// #660: surplus vesting token above `total - claimed` is rescuable; the
+// schedule stays fully backed and the beneficiary still claims `total`.
+#[test]
+fn rescue_vesting_token_surplus_only() {
+    let env = Env::default();
+    let (contract_id, admin, beneficiary, token) = setup_with_admin(&env, 100, 200, 400, 1_000);
+    let client = FeeVestingClient::new(&env, &contract_id);
+    let tc = TokenClient::new(&env, &token);
+
+    // Over-fund by 300.
+    StellarAssetClient::new(&env, &token).mint(&contract_id, &300);
+
+    // Partial claim halfway: 500 claimed, 500 outstanding, balance 800.
+    env.ledger().set_timestamp(250);
+    assert_eq!(client.claim_vested(), 500);
+    assert_eq!(tc.balance(&contract_id), 800);
+
+    // Rescue sweeps exactly the 300 surplus.
+    assert_eq!(client.rescue_token(&token, &admin), 300);
+    assert_eq!(tc.balance(&contract_id), 500);
+
+    // No surplus left.
+    assert!(client.try_rescue_token(&token, &admin).is_err());
+
+    // Beneficiary still receives the full total.
+    env.ledger().set_timestamp(400);
+    assert_eq!(client.claim_vested(), 500);
+    assert_eq!(tc.balance(&beneficiary), 1_000);
+    assert_eq!(tc.balance(&contract_id), 0);
 }

@@ -210,3 +210,18 @@ jobs:
       # job — Build contract and test fixtures to WASM, cargo test, and WASM
       # tests — collectively constitute the pre-flight checklist. The
       # duplicated step that re-ran them has been removed (issue #501).
+
+  fuzz-build:
+    # #641: the cargo-fuzz crate is excluded from the workspace, so nothing
+    # else compiles it and it silently drifted from the contract API. Build
+    # it (no fuzzing) on every PR so the next signature change fails here.
+    name: fuzz harness builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
+        with:
+          workspaces: fuzz
+      - name: cargo check fuzz crate
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins

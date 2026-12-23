@@ -40,6 +40,11 @@ frontend (report to
 that require a compromised admin key or already-leaked secret (that's a key-
 management incident, not a contract bug).
 
+For the contract-level trust boundaries — the privileged roles (admin,
+resolver, lending authority, KYC attestor, migration source, allowlisted
+token contracts), what each can do to escrowed funds, and the residual risks
+we already know about — see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+
 ## Deployment status
 
 This is presently a **testnet-only** deployment. It is production-shaped

@@ -67,6 +67,32 @@ function settingsFor(profile, method) {
   };
 }
 
+/// Validates that, for every method (default plus each per-method override),
+/// the merged fault probabilities sum to <= 1. Throws a clear error otherwise.
+export function validateProfile(profile) {
+  if (profile == null || typeof profile !== "object") {
+    throw new Error("chaos profile must be an object");
+  }
+  const methods = ["__default__", ...Object.keys(profile.methods ?? {})];
+  for (const method of methods) {
+    const { p } = settingsFor(profile, method === "__default__" ? "" : method);
+    let sum = 0;
+    for (const f of FAULTS) {
+      const v = p[f] ?? 0;
+      if (typeof v !== "number" || Number.isNaN(v) || v < 0) {
+        throw new Error(`chaos profile: invalid probability for ${method} ${f}: ${v}`);
+      }
+      sum += v;
+    }
+    if (sum > 1 + 1e-9) {
+      throw new Error(
+        `chaos profile: fault probabilities for ${method} sum to ${sum} (> 1); "pass" and later faults would be unreachable`,
+      );
+    }
+  }
+  return profile;
+}
+
 /// Picks one fault (or "pass") for a request. Probabilities are checked in
 /// FAULTS order against one roll, so they must sum to <= 1.
 export function pickFault(profile, method, roll) {
@@ -91,6 +117,7 @@ function readBody(req) {
 }
 
 export function createChaosProxy({ upstream, kind = "rpc", profile = {}, seed = 1, log = () => {} }) {
+  validateProfile(profile);
   const rand = rng(seed);
   const state = {
     enabled: true,
@@ -206,73 +233,86 @@ export function createChaosProxy({ upstream, kind = "rpc", profile = {}, seed = 
           rpcId = j.id ?? null;
           params = j.params;
         } catch {
-          method = "unparseable";
+          return send(res, rpcError(null, "invalid JSON"));
         }
       } else {
-        method = `${req.method} /${new URL(req.url, "http://x").pathname.split("/")[1] ?? ""}`;
+        const seg = req.url.split("?")[0].split("/").filter(Boolean)[0] ?? "";
+        method = `${req.method} /${seg}`;
       }
+
       bump(method, "requests");
+      if (!state.enabled) {
+        const r = await forward(req, body);
+        return send(res, r);
+      }
 
-      const fault = state.enabled ? pickFault(state.profile, method, rand()) : "pass";
-      const cfg = settingsFor(state.profile, method);
+      const fault = pickFault(state.profile, method, rand());
       bump(method, fault);
-      log({ at: Date.now(), method, fault });
+      log(`${method} -> ${fault}`);
 
-      switch (fault) {
-        case "hang":
-          await sleep(cfg.hangMs);
-          return res.destroy();
-        case "httpError":
-        case "rpcError":
-          return send(res, faultResponse(fault, rpcId));
-        case "dropAfter": {
-          await forward(req, body).catch(() => {});
-          if (rand() < 0.5) {
-            await sleep(cfg.hangMs);
-            return res.destroy();
-          }
-          return send(res, faultResponse("httpError", rpcId));
-        }
-        case "delay": {
-          const [lo, hi] = cfg.delayMs;
-          await sleep(lo + rand() * (hi - lo));
-          break;
-        }
+      if (fault === "hang") return; // never answer
+      if (fault === "httpError" || fault === "rpcError") return send(res, faultResponse(fault, rpcId));
+      if (fault === "delay") {
+        const { delayMs } = settingsFor(state.profile, method);
+        const [lo, hi] = delayMs;
+        await sleep(lo + rand() * (hi - lo));
+        return send(res, await forward(req, body));
       }
 
       const upstreamRes = await forward(req, body);
-      const lag = kind === "rpc" && state.enabled ? lagged(method, params, upstreamRes) : null;
-      if (lag) bump(method, "lagged");
-      send(res, lag ?? upstreamRes);
-    } catch (e) {
-      if (!res.headersSent) send(res, { status: 502, headers: {}, body: `chaos proxy: ${e.message}` });
+      if (fault === "dropAfter") {
+        const { hangMs } = settingsFor(state.profile, method);
+        if (rand() < 0.5) return; // hang
+        await sleep(hangMs);
+        return send(res, faultResponse("httpError", rpcId));
+      }
+
+      const lagRes = kind === "rpc" ? lagged(method, params, upstreamRes) : null;
+      if (lagRes) {
+        bump(method, "lagged");
+        return send(res, lagRes);
+      }
+      return send(res, upstreamRes);
+    } catch (err) {
+      log(`error: ${err?.message ?? err}`);
+      if (!res.headersSent) send(res, { status: 500, headers: { "content-type": "text/plain" }, body: `chaos proxy error: ${err?.message ?? err}` });
     }
   });
 
   async function control(req, res) {
-    const json = (o) => send(res, { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(o, null, 2) });
-    if (req.method === "GET") return json({ enabled: state.enabled, profile: state.profile, stats: state.stats });
-    if (req.url === "/__chaos/off") state.enabled = false;
-    else if (req.url === "/__chaos/on") state.enabled = true;
-    else state.profile = JSON.parse((await readBody(req)).toString());
-    return json({ enabled: state.enabled });
+    const path = req.url.split("?")[0];
+    if (req.method === "GET" && path === "/__chaos") {
+      return send(res, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: state.enabled, profile: state.profile, stats: state.stats }),
+      });
+    }
+    if (req.method === "POST" && path === "/__chaos/off") {
+      state.enabled = false;
+      return send(res, { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: false }) });
+    }
+    if (req.method === "POST" && path === "/__chaos/on") {
+      state.enabled = true;
+      return send(res, { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) });
+    }
+    if (req.method === "POST" && path === "/__chaos") {
+      let next;
+      try {
+        next = JSON.parse((await readBody(req)).toString());
+      } catch {
+        return send(res, { status: 400, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "invalid JSON" }) });
+      }
+      try {
+        validateProfile(next);
+      } catch (err) {
+        return send(res, { status: 400, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: err.message }) });
+      }
+      state.profile = next;
+      return send(res, { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ profile: state.profile }) });
+    }
+    return send(res, { status: 404, headers: { "content-type": "text/plain" }, body: "not found" });
   }
 
-  return {
-    server,
-    state,
-    setProfile(p) {
-      state.profile = p;
-    },
-    setEnabled(on) {
-      state.enabled = on;
-    },
-    stats: () => structuredClone(state.stats),
-    listen: (port) => new Promise((r) => server.listen(port, "127.0.0.1", () => r(server.address().port))),
-    close: () =>
-      new Promise((r) => {
-        server.close(() => r());
-        server.closeAllConnections(); // hung requests would otherwise hold close() open
-      }),
-  };
+  return { server, state, listen: (port = 0) => new Promise((resolve) => server.listen(port, () => resolve(server.address().port))), close: () => new Promise((resolve) => server.close(resolve)) };
 }
