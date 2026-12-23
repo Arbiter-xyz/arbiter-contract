@@ -51,7 +51,7 @@ use libfuzzer_sys::fuzz_target;
 use oracle_escrow::{OracleEscrow, OracleEscrowClient, Status};
 use soroban_sdk::{
     testutils::{Address as _, EnvTestConfig, Ledger},
-    token, Address, Env, Vec,
+    token, Address, BytesN, Env, Vec,
 };
 
 // ---- small domain to maximise collisions -----------------------------------
@@ -195,12 +195,9 @@ impl H {
             .address();
         let admin = Address::generate(&env);
         let platform = Address::generate(&env);
-        let contract = env.register(OracleEscrow, ());
-
-        let client = OracleEscrowClient::new(&env, &contract);
-        client.initialize(&admin, &token, &platform, &TIMEOUT);
-        // #668: allowlist the second asset so `_asset` ops are reachable.
-        let _ = client.try_add_allowed_asset(&admin, &token2);
+        // #641: initialize() was replaced by __constructor; its arguments
+        // are passed at registration.
+        let contract = env.register(OracleEscrow, (&admin, &token, &platform, &TIMEOUT));
 
         let sac = token::StellarAssetClient::new(&env, &token);
         let sac2 = token::StellarAssetClient::new(&env, &token2);
@@ -238,6 +235,17 @@ impl H {
         idx as u64 % N_QIDS
     }
 
+    /// #641: resolve() takes a 32-byte answer hash (#59). Derive one
+    /// deterministically from the op's bytes so the fuzzer still controls it.
+    fn answer_hash(&self, qid: u8, workers: &[u8], losers: &[u8]) -> BytesN<32> {
+        let mut h = [0u8; 32];
+        h[0] = qid;
+        for (i, b) in workers.iter().chain(losers.iter()).enumerate() {
+            h[1 + i % 31] ^= *b;
+        }
+        BytesN::from_array(&self.env, &h)
+    }
+
     fn worker_vec(&self, indices: &[u8]) -> Vec<Address> {
         let mut v = Vec::new(&self.env);
         for &i in indices {
@@ -273,7 +281,8 @@ impl H {
                 let wv = self.worker_vec(workers);
                 let lv = self.worker_vec(losers);
                 if wv.is_empty() { return; }
-                let _ = c.try_resolve(&self.qid(*qid), &wv, &lv);
+                let hash = self.answer_hash(*qid, workers, losers);
+                let _ = c.try_resolve(&self.qid(*qid), &wv, &lv, &hash);
             }
             Op::Refund { qid } => {
                 let _ = c.try_refund(&self.qid(*qid));
