@@ -533,3 +533,9 @@ number; a PR that reg
 
 <!-- handsoff-issue-429 -->
 - #429: Make preview_resolve() round slash redistribution per loser like resolve()
+
+<!-- handsoff-issue-400 -->
+- #400: record_reputation()'s doc comment is misplaced 100+ lines away, orphaned directly above the unrelated sweep_timeouts()
+
+<!-- handsoff-issue-401 -->
+- #401: migrate_pending() and migrate_balances() have no batch-size cap — each iteration makes a cross-contract call, making resource exhaustion more likely than in the already-tra
