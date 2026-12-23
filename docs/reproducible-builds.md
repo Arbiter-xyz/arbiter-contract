@@ -25,13 +25,14 @@ and symbols are stripped, so neither can carry paths or timestamps.
 
 ## Base image pinning
 
-The Dockerfile `FROM` line pins the base image by **tag only**
-(`rust:1.89.0-slim-bookworm`), not by digest. A tag is a mutable pointer: a
-Debian security rebuild of `slim-bookworm` republishes the same tag with
-different underlying layers, so two builds of the same commit at different
-times can pull different base images. That does not change the rustc version
-(the tag pins 1.89.0), but it can change the OS packages and toolchain
-packaging baked into the image, which is enough to shift the WASM hash.
+Reviewed in #268: the Dockerfile `FROM` line pins the base image by **tag
+only** (`rust:1.89.0-slim-bookworm`), not by digest. A tag is a mutable
+pointer: a Debian security rebuild of `slim-bookworm` republishes the same
+tag with different underlying layers, so two builds of the same commit at
+different times can pull different base images. That does not change the
+rustc version (the tag pins 1.89.0), but it can change the OS packages and
+toolchain packaging baked into the image, which is enough to shift the WASM
+hash.
 
 This is a known limitation, not a bug in the current setup: the
 reproducibility guarantee holds for a given base image, and the CI job
