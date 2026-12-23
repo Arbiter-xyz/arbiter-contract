@@ -20,6 +20,16 @@ actually matches this tag's source, rather than trusting the tag name alone.
 
 ## [Unreleased]
 
+- Added `get_question_schema_hash(question_id) -> Option<BytesN<32>>`, the
+  reader for the commitment stored by `submit_with_schema_hash()` (#650).
+- `__constructor` now emits a `contract_initialized` event carrying admin,
+  token, platform, timeout_ledgers and decimals (#648).
+- **Breaking (class C):** `import_question()` takes a trailing
+  `schema_hash: Option<BytesN<32>>`; `migrate_pending()` passes the
+  question's commitment to the target and removes it from the source.
+  Source and target must run the same version (#652).
+- `get_category_count()` docs now describe the real behaviour: a cumulative
+  count of `submit_with_category()` questions (#653).
 - Changed `StakeInfo` (returned by `get_stake_info` / `get_stake_info_asset`):
   the single `warming_since` field is replaced by `warming_tranches`, an
   optional list of `{ amount, since }` top-ups. Each `stake()` /
