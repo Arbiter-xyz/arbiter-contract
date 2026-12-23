@@ -70,3 +70,22 @@ fn set_quorum_bounds_rejects_min_greater_than_max_and_stores_nothing() {
     assert_eq!(res, Err(Ok(ContractError::InvalidAmount)));
     assert_eq!(c.get_quorum_bounds(), (0, u32::MAX));
 }
+
+// #636: min above the fixed MAX_QUORUM_SIZE cap would brick every settlement.
+#[test]
+fn set_quorum_bounds_rejects_min_above_max_quorum_size_and_keeps_old_bounds() {
+    let f = setup();
+    let c = client(&f);
+    c.set_quorum_bounds(&2, &10);
+    let res = c.try_set_quorum_bounds(&(MAX_QUORUM_SIZE + 1), &u32::MAX);
+    assert_eq!(res, Err(Ok(ContractError::InvalidAmount)));
+    assert_eq!(c.get_quorum_bounds(), (2, 10));
+}
+
+#[test]
+fn set_quorum_bounds_accepts_min_equal_to_max_quorum_size() {
+    let f = setup();
+    let c = client(&f);
+    c.set_quorum_bounds(&MAX_QUORUM_SIZE, &MAX_QUORUM_SIZE);
+    assert_eq!(c.get_quorum_bounds(), (MAX_QUORUM_SIZE, MAX_QUORUM_SIZE));
+}
