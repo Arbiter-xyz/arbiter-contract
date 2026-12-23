@@ -1,0 +1,67 @@
+name: Mutation Testing
+
+on:
+  schedule:
+    # Weekly, Mondays at 03:00 UTC.
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    name: cargo-mutants (settlement paths)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-mutants-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-mutants-
+
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+
+      - name: Run cargo-mutants on settlement code
+        # Report-only: never fail the job on surviving mutants.
+        continue-on-error: true
+        run: |
+          cargo mutants \
+            --file src/lib.rs \
+            --re 'settle|slash|mul_bps|distribute|route_platform_take|do_refund' \
+            --timeout 300
+
+      - name: Upload mutants.out artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out
+          path: mutants.out/
+          if-no-files-found: ignore
+
+      - name: Post surviving mutants to job summary
+        if: always()
+        run: |
+          {
+            echo '## cargo-mutants surviving mutants'
+            echo
+            if [ -f mutants.out/missed.txt ]; then
+              echo '```'
+              cat mutants.out/missed.txt
+              echo '```'
+            else
+              echo 'No surviving mutants reported (or mutants.out/missed.txt not produced).'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
