@@ -542,3 +542,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-626 -->
 - #626: Two type errors block the build: settle_asset() platform arg and migrate_balances() *token
+
+<!-- handsoff-issue-627 -->
+- #627: complete_unstake_asset() never transfers tokens: unbonded non-default stake is lost
