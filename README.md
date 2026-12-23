@@ -534,14 +534,5 @@ number; a PR that reg
 <!-- handsoff-issue-429 -->
 - #429: Make preview_resolve() round slash redistribution per loser like resolve()
 
-<!-- handsoff-issue-624 -->
-- #624: main does not parse: open_question() has a truncated duplicate header at lib.rs:1674-1689
-
-<!-- handsoff-issue-625 -->
-- #625: ContractError: code 406 used twice, dead #125 variants back (regression of #483)
-
-<!-- handsoff-issue-626 -->
-- #626: Two type errors block the build: settle_asset() platform arg and migrate_balances() *token
-
-<!-- handsoff-issue-627 -->
-- #627: complete_unstake_asset() never transfers tokens: unbonded non-default stake is lost
+<!-- handsoff-issue-632 -->
+- #632: reopen_question() and import_question() bypass the pending-upgrade timeout clamp
