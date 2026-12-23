@@ -511,3 +511,77 @@ fn upgrading_to_a_hash_that_was_never_uploaded_leaves_v2_running() {
     c.resolve(&1, &Vec::from_array(&fx.env, [Address::generate(&fx.env)]), &Vec::new(&fx.env), &BytesN::from_array(&fx.env, &[0u8; 32]));
     assert_eq!(c.get_question(&1).status, Status::Resolved);
 }
+
+// #654: re-proposing replaces the pending upgrade, and the dropped hash is
+// announced with upgrade_cancelled before the new upgrade_proposed.
+#[test]
+fn re_proposing_an_upgrade_cancels_the_replaced_hash() {
+    let fx = setup(None);
+    let c = fx.client();
+    let first = fake_hash(&fx.env, 1);
+    let second = fake_hash(&fx.env, 2);
+    c.propose_upgrade(&first);
+    c.propose_upgrade(&second);
+
+    let events = fx.env.events().all();
+    let n = events.len();
+    let (_, cancel_topics, cancel_data) = events.get(n - 2).unwrap();
+    let topic: Symbol = cancel_topics.get(0).unwrap().into_val(&fx.env);
+    assert_eq!(topic, Symbol::new(&fx.env, "upgrade_cancelled"));
+    let data: Map<Symbol, Val> = cancel_data.into_val(&fx.env);
+    let cancelled: BytesN<32> = data.get(Symbol::new(&fx.env, "wasm_hash")).unwrap().into_val(&fx.env);
+    assert_eq!(cancelled, first);
+
+    let (_, proposed_topics, _) = events.get(n - 1).unwrap();
+    let topic: Symbol = proposed_topics.get(0).unwrap().into_val(&fx.env);
+    assert_eq!(topic, Symbol::new(&fx.env, "upgrade_proposed"));
+    assert_eq!(c.get_pending_upgrade().unwrap().wasm_hash, second);
+}
+
+// #654: set_established_answer_count emits old/new, and nothing when unchanged.
+#[test]
+fn set_established_answer_count_emits_change_event() {
+    let fx = setup(None);
+    let c = fx.client();
+    let old = c.get_established_answer_count();
+    let new = old + 3;
+    c.set_established_answer_count(&new);
+
+    let (_, topics, data) = fx.env.events().all().last().unwrap();
+    let topic: Symbol = topics.get(0).unwrap().into_val(&fx.env);
+    assert_eq!(topic, Symbol::new(&fx.env, "established_answer_count_changed"));
+    let data: Map<Symbol, Val> = data.into_val(&fx.env);
+    let o: u32 = data.get(Symbol::new(&fx.env, "old")).unwrap().into_val(&fx.env);
+    let n: u32 = data.get(Symbol::new(&fx.env, "new")).unwrap().into_val(&fx.env);
+    assert_eq!((o, n), (old, new));
+
+    c.set_established_answer_count(&new);
+    assert_eq!(fx.env.events().all().len(), 0);
+}
+
+// #654: set_lending_authority emits old/new, and nothing when unchanged.
+#[test]
+fn set_lending_authority_emits_change_event() {
+    let fx = setup(None);
+    let c = fx.client();
+    let first = Address::generate(&fx.env);
+    let second = Address::generate(&fx.env);
+
+    c.set_lending_authority(&first);
+    let (_, topics, data) = fx.env.events().all().last().unwrap();
+    let topic: Symbol = topics.get(0).unwrap().into_val(&fx.env);
+    assert_eq!(topic, Symbol::new(&fx.env, "lending_authority_changed"));
+    let data: Map<Symbol, Val> = data.into_val(&fx.env);
+    let o: Option<Address> = data.get(Symbol::new(&fx.env, "old")).unwrap().into_val(&fx.env);
+    let n: Address = data.get(Symbol::new(&fx.env, "new")).unwrap().into_val(&fx.env);
+    assert_eq!((o, n), (None, first.clone()));
+
+    c.set_lending_authority(&second);
+    let (_, _, data) = fx.env.events().all().last().unwrap();
+    let data: Map<Symbol, Val> = data.into_val(&fx.env);
+    let o: Option<Address> = data.get(Symbol::new(&fx.env, "old")).unwrap().into_val(&fx.env);
+    assert_eq!(o, Some(first));
+
+    c.set_lending_authority(&second);
+    assert_eq!(fx.env.events().all().len(), 0);
+}

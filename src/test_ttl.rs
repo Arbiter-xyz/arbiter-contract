@@ -571,3 +571,20 @@ fn testnet_fork_v030_fully_archived_question_still_refunds() {
         legacy: false,
     });
 }
+
+#[test]
+fn schema_hash_lives_at_least_as_long_as_its_question() {
+    let w = world(current, 100);
+    let c = OracleEscrowClient::new(&w.env, &w.contract_id);
+    c.submit_with_schema_hash(&w.payer, &1, &AMOUNT, &BytesN::from_array(&w.env, &[1u8; 32]));
+
+    let q = persistent_ttl(&w, &DataKey::Question(1));
+    let h = persistent_ttl(&w, &DataKey::QuestionSchemaHash(1));
+    assert!(h >= q, "schema hash ttl {h} < question ttl {q}");
+
+    advance_to(&w.env, w.env.ledger().sequence() + 3 * DAY_LEDGERS);
+    c.touch_question(&1);
+    let q = persistent_ttl(&w, &DataKey::Question(1));
+    let h = persistent_ttl(&w, &DataKey::QuestionSchemaHash(1));
+    assert!(h >= q, "after touch: schema hash ttl {h} < question ttl {q}");
+}

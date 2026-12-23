@@ -85,3 +85,40 @@ fn reopen_by_a_different_payer_is_rejected() {
     assert_eq!(c.get_question(&4).status, Status::Refunded);
     assert_eq!(token_client(&f).balance(&other), AMOUNT);
 }
+
+#[test]
+fn reopen_clears_the_old_schema_hash_and_emits_question_opened() {
+    use soroban_sdk::testutils::Events as _;
+    use soroban_sdk::{Symbol, TryFromVal};
+
+    let f = setup();
+    let c = client(&f);
+
+    c.submit_with_schema_hash(&f.payer, &7, &AMOUNT, &BytesN::from_array(&f.env, &[9u8; 32]));
+    f.env.ledger().with_mut(|li| {
+        li.sequence_number += TIMEOUT_LEDGERS as u32 + 1;
+    });
+    c.refund_timeout(&7);
+    c.reopen_question(&f.payer, &7, &AMOUNT);
+
+    let opened = f
+        .env
+        .events()
+        .all()
+        .iter()
+        .filter(|(emitter, topics, _)| {
+            *emitter == f.contract_id
+                && Symbol::try_from_val(&f.env, &topics.get(0).unwrap()).ok()
+                    == Some(Symbol::new(&f.env, "question_opened"))
+        })
+        .count();
+    assert_eq!(opened, 1);
+
+    let has_hash = f.env.as_contract(&f.contract_id, || {
+        f.env
+            .storage()
+            .persistent()
+            .has(&crate::DataKey::QuestionSchemaHash(7))
+    });
+    assert!(!has_hash);
+}

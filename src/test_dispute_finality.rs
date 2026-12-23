@@ -161,3 +161,25 @@ fn abandoned_escalation_can_be_refunded_via_admin_recovery() {
     assert_eq!(q.status, Status::Refunded);
     assert_eq!(c.get_balance(&f.payer), before + AMOUNT);
 }
+
+// #633: the dispute window must be in 1..=MAX_DISPUTE_WINDOW_LEDGERS.
+#[test]
+fn resolve_challengeable_rejects_out_of_bounds_dispute_windows() {
+    let f = setup();
+    let c = client(&f);
+    let worker = Address::generate(&f.env);
+
+    c.submit(&f.payer, &1, &AMOUNT);
+    let workers = Vec::from_array(&f.env, [worker]);
+    let losers = Vec::new(&f.env);
+
+    for bad in [0u32, MAX_DISPUTE_WINDOW_LEDGERS + 1, u32::MAX] {
+        let res = c.try_resolve_challengeable(&1, &workers, &losers, &bad);
+        assert_eq!(res, Err(Ok(ContractError::InvalidTimeout)));
+        assert_eq!(c.get_question(&1).status, Status::Pending);
+        assert!(c.get_pending_resolution(&1).is_none());
+    }
+
+    c.resolve_challengeable(&1, &workers, &losers, &MAX_DISPUTE_WINDOW_LEDGERS);
+    assert_eq!(c.get_question(&1).status, Status::ResolvedPending);
+}
