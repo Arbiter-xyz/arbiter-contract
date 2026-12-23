@@ -99,23 +99,31 @@ keep-alive path, or could it archive with no caller ever touching it again?
 | key | keep-alive path | verdict |
 |---|---|---|
 | `PasskeyPubkey` | Written once at registration; read only by `verify_passkey_auth()`, not on every authenticated call. Each call that invokes `verify_passkey_auth()` re-extends the instance/code. | Fine as-is: a passkey that is never used again is dead by definition, and auto-restore covers a later re-use. |
-| `KycAttestation` | Written by the attestation call; not read by the current settlement path (the check was removed). | The entry lives in instance storage and is re-extended on any state-changing call. If a future path re-reads it, auto-restore will cover a cold read. |
-| `StakeSnapshot` | Written alongside `Stake`. **`touch(address)` does not extend `StakeSnapshot`** — `touch` does not know the ledgers required to bump a snapshot. The entry is re-extended only when a path that writes it is called. | As long as staking activity continues, archival is unlikely. For long-idle stakes, the backend sweep should touch the snapshot explicitly or rely on auto-restore at the next stake/unstake. |
+| `KycAttestation` | Written by the attestation call (persistent storage); not read by the current settlement path (the check was removed). | No active keep-alive path. Auto-restore covers a cold read if a future path re-reads it. |
+| `StakeSnapshot` | Written only by `snapshot_stake()` — not alongside `Stake`. **`touch(address)` does not extend `StakeSnapshot`** — `touch` does not know the ledgers required to bump a snapshot. The entry is re-extended only when `snapshot_stake()` is called again. | As long as snapshotting continues, archival is unlikely. For long-idle stakes, the backend sweep should call `snapshot_stake()` again or rely on auto-restore at the next read. |
 | `ChallengerBond` | Written when a challenge is opened; read by the resolution path that settles or slashes it. | Fine as-is: the resolution path reads it, and auto-restore covers a cold read. |
 | `PendingResolution` | Written when a question enters resolution; read by the finalize path. | Fine as-is: read on the path that finalizes it. |
 | `EscalatedQuestion` | Written on escalation; read by the escalation-resolution path. | Fine as-is: read on the path that resolves it. |
-| `QuestionTemplate` | Written by the template-authoring call; read when a question is created from it. | Fine as-is: read on the create path, and auto-restore covers a cold read. |
+| `QuestionSchemaHash` | Written by `open_question()` / `charge()` when an optional schema hash is supplied. | No active keep-alive. Auto-restore on read; holds no funds. |
+| `CategoryCount` | Written by `open_question()` / `charge()` when an optional category is supplied; read by `get_category_count()`. | No active keep-alive. Auto-restore on read. |
+| `ParticipantList` / `ParticipantAt` / `ParticipantPos` | Written by the internal participant-registration helper; read by enumeration queries. | No active keep-alive. Auto-restore on read; holds no funds. |
+| `OwedLock` | Written and read by the lock/unlock-owed path. | Re-extended on every write by `set_persistent`. Auto-restore covers cold reads. |
+| `TopUpThreshold` | Written and extended by `set_top_up_threshold()`; read by the top-up check path. | Re-extended explicitly on write. Auto-restore covers cold reads. |
+| `ResolvedCount` | Written by `record_resolved_credit()` inside `resolve()`'s loop. | Re-extended on every write by `set_persistent`. |
+| `LeaderboardEntries` | Written by `update_leaderboard()` via `set_persistent`. | Re-extended on every write by `set_persistent`. |
+| `Reputation` | Written by `record_reputation()` via `set_persistent`. | Re-extended on every write by `set_persistent`. |
+| `ReputationRecorded` | Written once per question by `record_reputation()` via `set_persistent` to prevent double-recording. | Re-extended on write by `set_persistent`; read on the guard check. Auto-restore covers cold reads. |
 
-Conclusion: there is no fund-safety gap, but three of these keys have no
-keep-alive path: `PasskeyPubkey`, `KycAttestation` and `StakeSnapshot`. None
-holds funds or gates settlement, so archival cannot strand money. The earlier
+Conclusion: there is no fund-safety gap, but several keys have no active
+keep-alive path: `PasskeyPubkey`, `KycAttestation`, `StakeSnapshot`,
+`QuestionSchemaHash`, `CategoryCount`, `ParticipantList`/`ParticipantAt`/`ParticipantPos`.
+None holds funds or gates settlement, so archival cannot strand money. The earlier
 claim that `touch(address)` protects `StakeSnapshot` was wrong: it extends only
 Owed/Stake/Balance (and `touch_asset()` the asset-scoped equivalents), not
-snapshots. Protocol 23 auto-restore keeps a cold read of all three correct, just
-costlier. `ChallengerBond`, `PendingResolution`, `EscalatedQuestion` and
-`QuestionTemplate` are read on the path that consumes them, with the same
-cold-read trade-off. The backend sweep below is the operational backstop for
-Owed/Stake/Balance only.
+snapshots. Protocol 23 auto-restore keeps a cold read of all these correct, just
+costlier. `ChallengerBond`, `PendingResolution` and `EscalatedQuestion` are read
+on the path that consumes them, with the same cold-read trade-off. The backend
+sweep below is the operational backstop for Owed/Stake/Balance only.
 
 ## Operational guidance
 

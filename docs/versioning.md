@@ -4,7 +4,7 @@
 document records **whether a change is safe for a live instance**: can an
 existing deployment be upgraded in place to the new `lib.rs`, or does the
 change need a migration or a fresh deployment? Every PR that touches
-`DataKey`, `AssetKey`, `ContractError`, `Question`/`StoredQuestion`, or any
+`DataKey`, `AssetKey`, `ContractError`, `Question`, or any
 other `#[contracttype]` stored on-chain must add an entry here using the
 template at the bottom.
 
@@ -23,8 +23,8 @@ The rules that follow from this table:
   no other open PR has claimed (20s, 100s, 200s, 300s and 400s are taken).
 - **Never add a field to a stored struct.** Store new metadata under a new
   key instead, as `QuestionSchemaHash(u64)` does next to the frozen
-  `StoredQuestion`. A new field on the *returned* `Question` is class C,
-  not B, because `StoredQuestion` stays unchanged.
+  `Question`. A new field on the *returned* `Question` is class C,
+  not B, because the stored `Question` stays unchanged.
 - **Never change the value type of an existing key.** Add a new key and read
   the old one as a fallback.
 
@@ -42,9 +42,10 @@ README used to carry are no longer in it.)
 | 5 | Bounded quorum + timelocked upgrades (`8f83e1d`) | **First in-place upgrade mechanism** (`propose_upgrade`/`execute_upgrade`/`version()`); `QuorumTooLarge = 15`, upgrade errors 16–18 on this branch | A on its own branch; **D** once merged with #4 |
 | 6 | Reconciling 4 + 5 on `main` (later merges) | Codes 15–18 collided. `QuorumTooLarge` moved to `200`; 15–19 kept #4's meaning. A client built against #5 would misread 15–18. | **D** |
 | 7 | Feature batches `#141`–`#152` | `AssetKey` enum added so multi-asset keys don't reshape `DataKey`; many new `DataKey` variants; errors in 20s/30s/100s/300s; `set_admin` now schedules a rotation instead of applying it (behavioral C) | A (+C for `set_admin`) |
-| 8 | Schema hash / category counts (`1d69e7a`) | `Question` gained `schema_hash`, but storage kept the frozen `StoredQuestion` + `+QuestionSchemaHash(u64)`; `+CategoryCount(Symbol)` | A for storage, C for `Question` return shape |
+| 8 | Schema hash / category counts (`1d69e7a`) | `+QuestionSchemaHash(u64)`, `Question` unchanged (hash stored separately, not in the struct); `+CategoryCount(Symbol)` | A for storage, C for `Question` return shape |
 | 9 | Circuit breaker + health view (#109/#110, this PR) | `+Paused`, `+OpenQuestionCount`, `+TotalOpenedCount`, `+TotalResolvedCount`, `+TotalRefundedCount` (instance); `+set_paused`, `+is_paused`, `+get_health`; `+ContractPaused = 403`; `+PausedChanged` event | A |
 | 10 | `ContractPaused` code correction (#427) | This table and `docs/circuit-breaker.md` previously recorded `ContractPaused = 400`, but `400` is `NoUnanimousConsensus` (per `src/lib.rs` and `CHANGELOG.md`) and `ContractPaused` is `403`. Code is canonical; docs corrected. Release note: clients matching `400` as "paused" must match `403` instead; `400` means only `NoUnanimousConsensus`. | **D** (docs) |
+| 11 | Bucket-preserving balance migration (#635) | `import_balances(source, token, address, stake_amount: i128, owed, balance)` → `import_balances(source, token, address, stake: StakeInfo, owed, balance)`. The target now merges settled / warming tranches / unbonding separately instead of crediting the total as settled. Source and target must both run this version. | **C** |
 
 Deployment history: every release up to v0.3.0 shipped as a **fresh
 deployment**, because the contract had no way to replace its own code. Since
@@ -65,7 +66,7 @@ in row 6; do not renumber or reuse them (class D).
 
 - [ ] New/changed `DataKey` / `AssetKey` variants:
 - [ ] Any existing key's **value type** changed? (yes → B)
-- [ ] Any stored struct (`StoredQuestion`, `StakeInfo`, …) field added/removed/reordered? (yes → B)
+- [ ] Any stored struct (`Question`, `StakeInfo`, …) field added/removed/reordered? (yes → B)
 - [ ] Any `ContractError` discriminant renumbered, reused or removed? (yes → D)
 - [ ] New `ContractError` codes and the range they come from:
 - [ ] Any entry point signature / return type changed or removed? (yes → C)

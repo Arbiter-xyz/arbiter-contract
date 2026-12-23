@@ -27,7 +27,7 @@ security surface in the project. In particular:
   `escalate()`/`escalate_resolve()`, `resolve_challengeable()`/
   `dispute_resolve()`/`finalize_resolve()`, `refund()`/`refund_timeout()`.
 - Authorization gating: every state-mutating entry point's `require_auth()`/
-  `require_admin()`/`require_resolver_or_admin()` checks, and the
+  `require_admin()`/`require_resolver_else_admin()` checks, and the
   `__constructor` setup, admin-rotation, and upgrade-proposal flows.
 - Arithmetic correctness in fee, slash, and stake-maturity computations.
 - The upgrade mechanism itself (`propose_upgrade()`/`execute_upgrade()`) and
@@ -39,6 +39,11 @@ frontend (report to
 [arbiter-app](https://github.com/Arbiter-xyz/arbiter-app)), and findings
 that require a compromised admin key or already-leaked secret (that's a key-
 management incident, not a contract bug).
+
+For the contract-level trust boundaries — the privileged roles (admin,
+resolver, lending authority, KYC attestor, migration source, allowlisted
+token contracts), what each can do to escrowed funds, and the residual risks
+we already know about — see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
 
 ## Deployment status
 

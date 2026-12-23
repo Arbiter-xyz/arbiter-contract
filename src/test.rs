@@ -1,4 +1,5 @@
 #![cfg(test)]
+extern crate std;
 
 use super::*;
 use soroban_sdk::{
@@ -99,12 +100,9 @@ pub(crate) fn setup() -> Fixture {
     let token_address = sac.address();
     token::StellarAssetClient::new(&env, &token_address).mint(&payer, &(AMOUNT * 100));
 
-    let contract_id = env.register(OracleEscrow, ());
-    OracleEscrowClient::new(&env, &contract_id).initialize(
-        &admin,
-        &token_address,
-        &platform,
-        &TIMEOUT_LEDGERS,
+    let contract_id = env.register(
+        OracleEscrow,
+        (admin.clone(), token_address.clone(), platform.clone(), TIMEOUT_LEDGERS),
     );
 
     Fixture {
@@ -124,12 +122,9 @@ fn setup_large_values() -> Fixture {
     let platform = Address::generate(&env);
     let payer = Address::generate(&env);
     let token_address = env.register(SixDecimalAsset, ());
-    let contract_id = env.register(OracleEscrow, ());
-    OracleEscrowClient::new(&env, &contract_id).initialize(
-        &admin,
-        &token_address,
-        &platform,
-        &TIMEOUT_LEDGERS,
+    let contract_id = env.register(
+        OracleEscrow,
+        (admin.clone(), token_address.clone(), platform.clone(), TIMEOUT_LEDGERS),
     );
     Fixture {
         env,
@@ -147,12 +142,24 @@ pub(crate) fn contract_events(
     soroban_sdk::Vec<soroban_sdk::Val>,
     soroban_sdk::Val,
 )> {
+    // soroban-sdk 23: events().all() yields XDR ContractEvents; convert the
+    // ones emitted by this contract back into (topics, data) host values.
+    use soroban_sdk::xdr::ContractEventBody;
+    use soroban_sdk::TryFromVal;
     f.env
         .events()
         .all()
+        .filter_by_contract(&f.contract_id)
+        .events()
         .iter()
-        .filter_map(|(emitter, topics, data)| {
-            (emitter == &f.contract_id).then(|| (topics.clone(), data.clone()))
+        .map(|ev| {
+            let ContractEventBody::V0(body) = &ev.body;
+            let mut topics = soroban_sdk::Vec::<soroban_sdk::Val>::new(&f.env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(&f.env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(&f.env, &body.data).unwrap();
+            (topics, data)
         })
         .collect()
 }
@@ -413,11 +420,30 @@ fn resolve_and_refund_on_unknown_id_fails() {
 }
 
 #[test]
-fn double_initialize_fails() {
-    let f = setup();
-    let c = client(&f);
-    let res = c.try_initialize(&f.admin, &f.token_address, &f.platform, &TIMEOUT_LEDGERS);
-    assert_eq!(res, Err(Ok(ContractError::AlreadyInitialized)));
+#[should_panic]
+fn constructor_rejects_timeout_above_max() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let platform = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    env.register(
+        OracleEscrow,
+        (admin, sac.address(), platform, MAX_TIMEOUT_LEDGERS + 1),
+    );
+}
+
+#[test]
+fn constructor_accepts_max_timeout() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let platform = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    env.register(
+        OracleEscrow,
+        (admin, sac.address(), platform, MAX_TIMEOUT_LEDGERS),
+    );
 }
 
 // Gated like MAX_QUORUM_SIZE: the bench-uncapped-quorum build lifts the cap.
@@ -443,17 +469,17 @@ fn resolve_by_consensus_rejects_more_than_max_quorum_size() {
 }
 
 #[test]
-fn initialize_rejects_zero_timeout() {
+#[should_panic]
+fn constructor_rejects_zero_timeout() {
+    // __constructor returns ContractError::InvalidTimeout, which aborts
+    // registration.
     let env = Env::default();
     env.mock_all_auths();
     let admin = Address::generate(&env);
     let platform = Address::generate(&env);
     let token_issuer = Address::generate(&env);
     let sac = env.register_stellar_asset_contract_v2(token_issuer);
-    let contract_id = env.register(OracleEscrow, ());
-    let c = OracleEscrowClient::new(&env, &contract_id);
-    let res = c.try_initialize(&admin, &sac.address(), &platform, &0u32);
-    assert_eq!(res, Err(Ok(ContractError::InvalidTimeout)));
+    env.register(OracleEscrow, (admin, sac.address(), platform, 0u32));
 }
 
 #[test]
@@ -1870,4 +1896,29 @@ fn charge_asset_while_paused_fails() {
         Err(Ok(ContractError::ContractPaused))
     );
     assert_eq!(tc.balance(&f.payer), before);
+}
+
+// #639: resolve() requires the resolver's auth when one is set (the admin's
+// is not used), and the admin's auth when none is set. Checked via
+// env.auths(), not just mock_all_auths().
+#[test]
+fn resolve_requires_resolver_auth_if_set_else_admin_auth() {
+    let f = setup();
+    let c = client(&f);
+    let hash = BytesN::from_array(&f.env, &[0u8; 32]);
+
+    // No resolver: admin's auth is required.
+    c.submit(&f.payer, &1, &AMOUNT);
+    let w1 = Address::generate(&f.env);
+    c.resolve(&1, &Vec::from_array(&f.env, [w1.clone()]), &Vec::new(&f.env), &hash);
+    assert!(f.env.auths().iter().any(|(a, _)| *a == f.admin));
+
+    // Resolver set: only the resolver's auth is required.
+    let resolver = Address::generate(&f.env);
+    c.set_resolver(&Some(resolver.clone()));
+    c.submit(&f.payer, &2, &AMOUNT);
+    c.resolve(&2, &Vec::from_array(&f.env, [w1]), &Vec::new(&f.env), &hash);
+    let auths = f.env.auths();
+    assert!(auths.iter().any(|(a, _)| *a == resolver));
+    assert!(!auths.iter().any(|(a, _)| *a == f.admin));
 }
