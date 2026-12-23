@@ -533,3 +533,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-429 -->
 - #429: Make preview_resolve() round slash redistribution per loser like resolve()
+
+<!-- handsoff-issue-264 -->
+- #264: Review: begin_unstake_asset()/complete_unstake_asset() untested alone
