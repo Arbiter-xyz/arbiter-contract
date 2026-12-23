@@ -282,6 +282,20 @@ The wizard prints the new contract id and these variable names at the end of
 a run. Until all three agree, release verification and the live backend/app
 will be pointing at different contracts.
 
+To confirm the deployed instance actually carries the intended configuration
+(admin, token, platform, timeout, WASM hash), run the read-only post-deploy
+check:
+
+```sh
+./scripts/verify-deployment.sh --network testnet --contract <CONTRACT_ID>
+```
+
+Expected values can be passed as flags or via an env file
+(`EXPECTED_ADMIN`, `EXPECTED_TOKEN`, `EXPECTED_PLATFORM`, `EXPECTED_TIMEOUT`,
+`EXPECTED_WASM_SHA256`). It only calls view functions and `stellar contract
+fetch`, prints a PASS/FAIL table, exits non-zero on any mismatch, and warns on
+any pending upgrade or admin rotation.
+
 ## Architecture
 
 Every current integration with the contract goes through the JavaScript
@@ -430,7 +444,12 @@ fees and releases them to a beneficiary on a linear vesting schedule. It is
 
 The platform operator deploys `fee-vesting` independently (its own
 `__constructor` takes the beneficiary, token, and vesting parameters) and is
-responsible for funding it. Platform fees reach the contract by a plain
+responsible for funding it. Use `scripts/deploy-fee-vesting.sh` to deploy it:
+the script validates the constructor arguments (schedule ordering, positive
+total, plausible unix-second timestamps, valid addresses), builds
+`fee_vesting.wasm`, deploys with the constructor args in one call, and reads
+back `beneficiary()` and `vested_amount()` to print the schedule. It supports
+`--dry-run`. Platform fees reach the contract by a plain
 `token::Client::transfer` from the platform address into the fee-vesting
 contract's balance — the same token the escrow contract uses. OracleEscrow
 itself does not push fees to it; the operator (or an off-chain settlement job)
@@ -533,3 +552,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-429 -->
 - #429: Make preview_resolve() round slash redistribution per loser like resolve()
+
+<!-- handsoff-issue-350 -->
+- #350: No get_lending_authority() view function
