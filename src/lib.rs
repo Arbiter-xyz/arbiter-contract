@@ -5540,4 +5540,4 @@ mod test_rpc_chaos;
 #[cfg(test)]
 mod test_commit_reveal;
 #[cfg(test)]
-mod test_event_regressions;
+mod test_footprint;
