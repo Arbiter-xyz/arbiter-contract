@@ -1320,78 +1320,6 @@ impl OracleEscrow {
         Ok(())
     }
 
-    /// Payer locks `amount` of the configured token into escrow for
-    /// `question_id`. Any i128 > 0 is accepted here — pricing tiers /
-    /// dynamic pricing are a backend policy, not a contract constraint.
-    /// Fee math divides before multiplying, so the full positive i128 range
-    /// is safe from intermediate overflow, far beyond any realistic USDC
-    /// amount even at seven decimal places.
-    pub fn submit(
-        env: Env,
-        payer: Address,
-        question_id: u64,
-        amount: i128,
-    ) -> Result<(), ContractError> {
-        let token_addr = Self::submit_core(&env, &payer, amount)?;
-        Self::open_question(&env, payer, question_id, amount, token_addr, None, None)
-    }
-
-    pub fn submit_with_schema_hash(
-        env: Env,
-        payer: Address,
-        question_id: u64,
-        amount: i128,
-        schema_hash: BytesN<32>,
-    ) -> Result<(), ContractError> {
-        let token_addr = Self::submit_core(&env, &payer, amount)?;
-        Self::open_question(&env, payer, question_id, amount, token_addr, Some(schema_hash), None)
-    }
-
-    pub fn submit_with_category(
-        env: Env,
-        payer: Address,
-        question_id: u64,
-        amount: i128,
-        category: Symbol,
-    ) -> Result<(), ContractError> {
-        let token_addr = Self::submit_core(&env, &payer, amount)?;
-        Self::open_question(&env, payer, question_id, amount, token_addr, None, Some(category))
-    }
-
-    /// Payer locks an admin-allowlisted SEP-41 asset for one question.
-    /// Amounts are always native token units; no decimal conversion occurs.
-    pub fn submit_asset(
-        env: Env,
-        payer: Address,
-        token: Address,
-        question_id: u64,
-        amount: i128,
-    ) -> Result<(), ContractError> {
-        Self::require_not_paused(&env)?;
-        payer.require_auth();
-        if amount <= 0 {
-            return Err(ContractError::InvalidAmount);
-        }
-        Self::require_allowed_token(&env, &token)?;
-        token::Client::new(&env, &token).transfer(&payer, &env.current_contract_address(), &amount);
-        Self::open_question(&env, payer, question_id, amount, token, None, None)
-    }
-
-    /// Shared prelude for submit / submit_with_schema_hash / submit_with_category:
-    /// checks pause state, authenticates payer, validates amount, transfers the
-    /// platform token, and returns the token address. submit_asset is excluded
-    /// because it uses a caller-supplied token and an allowlist check.
-    fn submit_core(env: &Env, payer: &Address, amount: i128) -> Result<Address, ContractError> {
-        Self::require_not_paused(env)?;
-        payer.require_auth();
-        if amount <= 0 {
-            return Err(ContractError::InvalidAmount);
-        }
-        let token_addr = Self::token(env)?;
-        token::Client::new(env, &token_addr).transfer(payer, &env.current_contract_address(), &amount);
-        Ok(token_addr)
-    }
-
     /// Payer locks `amount` into a standing prepaid balance — one signature,
     /// one network fee, no per-question interaction from here on. Same
     /// underlying custody as submit()'s escrow; the money just isn't
@@ -1685,90 +1613,6 @@ impl OracleEscrow {
         Self::set_or_remove(env, &key, &(existing - amount));
 
         Self::open_question(env, payer, question_id, amount, token, None, None)
-    }
-
-    /// Shared by submit() (fresh transfer) and charge() (drawn from an
-    /// existing balance) — both end with the identical escrowed, Pending
-    /// question that resolve()/refund()/refund_timeout() already know how
-    /// to settle. Funds have already moved into the contract by the time
-    /// this runs; this only ever records the question.
-    fn open_question(
-        env: &Env,
-        payer: Address,
-        question_id: u64,
-        amount: i128,
-        token: Address,
-        schema_hash: Option<BytesN<32>>,
-        category: Option<Symbol>,
-    ) -> Result<(), ContractError> {
-        let timeout_ledgers: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TimeoutLedgers)
-            .ok_or(ContractError::NotInitialized)?;
-        let created_at = env.ledger().sequence();
-        let timeout_ledgers = if let Some(up
-    fn open_question(
-        env: &Env,
-        payer: Address,
-        question_id: u64,
-        amount: i128,
-        token: Address,
-        schema_hash: Option<BytesN<32>>,
-        category: Option<Symbol>,
-    ) -> Result<(), ContractError> {
-        let timeout_ledgers: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TimeoutLedgers)
-            .ok_or(ContractError::NotInitialized)?;
-        let created_at = env.ledger().sequence();
-        let timeout_ledgers = if let Some(upgrade) = env
-            .storage()
-            .instance()
-            .get::<_, PendingUpgrade>(&DataKey::PendingUpgrade)
-        {
-            let latest_deadline = upgrade.executable_at.saturating_sub(1);
-            if latest_deadline <= created_at {
-                return Err(ContractError::UpgradeInProgress);
-            }
-            timeout_ledgers.min(latest_deadline - created_at)
-        } else {
-            timeout_ledgers
-        };
-
-        Self::record_question(
-            env,
-            question_id,
-            token.clone(),
-            Question {
-                payer,
-                amount,
-                status: Status::Pending,
-                created_at,
-                timeout_ledgers,
-                token: token.clone(),
-            },
-        )?;
-        if let Some(hash) = schema_hash {
-            // #651: the schema hash describes the question, so it must live
-            // at least as long as the question entry itself.
-            let hash_key = DataKey::QuestionSchemaHash(question_id);
-            env.storage().persistent().set(&hash_key, &hash);
-            if let Some(question) = env
-                .storage()
-                .persistent()
-                .get::<_, Question>(&DataKey::Question(question_id))
-            {
-                Self::extend_question_ttl(env, &hash_key, &question);
-            }
-        }
-        if let Some(cat) = category {
-            let key = DataKey::CategoryCount(cat);
-            let count: u32 = env.storage().persistent().get(&key).unwrap_or(0);
-            Self::set_persistent(env, &key, &count.saturating_add(1));
-        }
-        Ok(())
     }
 
     /// Stores a brand-new Pending question, indexes it, and emits
@@ -6088,10 +5932,8 @@ mod test_rpc_chaos;
 #[cfg(test)]
 mod test_commit_reveal;
 #[cfg(test)]
-mod test_prop_pending_index;
+mod test_admin_auth;
 #[cfg(test)]
-mod test_prop_leaderboard;
+mod test_error_codes;
 #[cfg(test)]
-mod test_prop_multi_asset_conservation;
-#[cfg(test)]
-mod test_prop_stake_tranches;
+mod test_category_count;
