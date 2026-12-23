@@ -533,3 +533,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-429 -->
 - #429: Make preview_resolve() round slash redistribution per loser like resolve()
+
+<!-- handsoff-issue-400 -->
+- #400: record_reputation()'s doc comment is misplaced 100+ lines away, orphaned directly above the unrelated sweep_timeouts()
