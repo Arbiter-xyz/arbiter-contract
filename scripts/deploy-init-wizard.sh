@@ -156,3 +156,32 @@ echo
 echo "==> done"
 echo "    contract id: ${CONTRACT_ID}"
 echo "    admin:       ${ADMIN}"
+
+# --- post-deploy verification -----------------------------------------------
+#
+# Read-only check that the deployed instance has the constructor arguments we
+# just supplied and that the on-chain WASM matches the artifact we uploaded.
+# A non-zero exit here means the deploy is misconfigured; propagate it.
+
+if command -v sha256sum >/dev/null 2>&1; then
+  WASM_SHA256="$(sha256sum "$WASM_OUT" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+  WASM_SHA256="$(shasum -a 256 "$WASM_OUT" | awk '{print $1}')"
+else
+  echo "warning: no sha256 tool found; skipping WASM hash verification" >&2
+  WASM_SHA256=""
+fi
+
+VERIFY_ARGS=(
+  --network "$NETWORK"
+  --contract "$CONTRACT_ID"
+  --expected-admin "$ADMIN"
+  --expected-token "$TOKEN"
+  --expected-platform "$PLATFORM"
+  --expected-timeout "$TIMEOUT_LEDGERS"
+)
+[[ -n "$WASM_SHA256" ]] && VERIFY_ARGS+=(--expected-wasm-sha256 "$WASM_SHA256")
+
+echo
+echo "==> verifying deployed contract ${CONTRACT_ID}"
+"${ROOT_DIR}/scripts/verify-deployment.sh" "${VERIFY_ARGS[@]}"

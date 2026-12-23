@@ -53,20 +53,31 @@ actually matches this tag's source, rather than trusting the tag name alone.
 - Added circuit breaker controls: `set_paused(paused)` (admin-only) toggles
   the contract-wide pause, `is_paused()` reads it, and `get_health()`
   returns an aggregate health view (#109, #110).
-- Added `submit_basket(payer, question_id, basket)` for a payout basket of
+- **Not yet implemented — tracked as #336.** The following describes the
+  intended design for `submit_basket(payer, question_id, basket)`; it is
+  not live in the contract yet, so calling it will fail until #336 ships.
+  Remove this caveat once #336 lands. Intended design: a payout basket of
   up to 8 distinct allowlisted assets, each `(token, amount)`. `resolve()`
   and `resolve_by_consensus()` settle each leg in its own asset with the same
   fee, dust, slash and credit rules as a single-asset question. `refund()`
   and `refund_timeout()` return every leg. `get_question_basket(question_id)`
   reads the legs back. A basket's `Question.amount` is 0.
-- Basket questions reject `escalate`, `resolve_challengeable`,
-  `migrate_pending`, `reopen_question` and `preview_resolve` with the new
-  `BasketNotSupported` (312) error. New `InvalidBasket` (313) error and
-  `basket_leg_settled` event.
+- **Not yet implemented — tracked as #336.** Basket questions are intended
+  to reject `escalate`, `resolve_challengeable`, `migrate_pending`,
+  `reopen_question` and `preview_resolve` with the new `BasketNotSupported`
+  (312) error, along with the new `InvalidBasket` (313) error and
+  `basket_leg_settled` event. These are not live until #336 ships.
 - `preview_resolve` now returns a `public_goods_take` field, and its
   `platform_take` is net of that share, so the preview matches the actual
   platform/public-goods transfers made by `resolve()` when
   `set_public_goods_config()` is active (#430).
+- Added owed-collateral locking (#92): `lock_owed(worker, amount)` locks a
+  worker's accrued `Owed` balance as collateral, `release_owed(worker, amount)`
+  releases it back, `get_locked_owed(worker)` reads the locked amount, and
+  `set_lending_authority(authority)` (admin-only) configures the address
+  permitted to lock/release on a worker's behalf. New `OwedLocked` and
+  `OwedReleased` events, plus four new `ContractError` variants for the
+  locking paths.
 
 ## [0.4.0] — allowlisted multi-asset settlement and delayed admin rotation
 

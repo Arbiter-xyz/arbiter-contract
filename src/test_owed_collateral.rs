@@ -104,3 +104,25 @@ fn lock_owed_rejects_an_unregistered_authority() {
     let res = c.try_lock_owed(&not_lender, &worker, &1);
     assert_eq!(res, Err(Ok(ContractError::NotLendingAuthority)));
 }
+
+#[test]
+fn fully_releasing_a_lock_removes_the_owed_lock_entry() {
+    let f = setup();
+    let c = client(&f);
+    let worker = Address::generate(&f.env);
+    resolve_one_worker(&f, &worker);
+
+    let owed = c.get_owed(&worker);
+    let lender = Address::generate(&f.env);
+    c.set_lending_authority(&lender);
+    c.lock_owed(&lender, &worker, &owed);
+    c.release_owed(&lender, &worker, &owed);
+
+    let present = f.env.as_contract(&f.contract_id, || {
+        f.env
+            .storage()
+            .persistent()
+            .has(&DataKey::OwedLock(worker.clone()))
+    });
+    assert!(!present);
+}

@@ -1,0 +1,39 @@
+name: Node Tools Tests
+
+on:
+  pull_request:
+    paths:
+      - 'tools/**'
+  push:
+    branches:
+      - main
+    paths:
+      - 'tools/**'
+
+permissions:
+  contents: read
+
+jobs:
+  node-tools:
+    name: Run tools/ test suites
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install tool dependencies
+        run: |
+          for dir in tools/*/; do
+            if [ -f "$dir/package.json" ]; then
+              echo "Installing dependencies in $dir"
+              (cd "$dir" && npm ci)
+            fi
+          done
+
+      - name: Run tools tests
+        run: node --test tools/**/*.test.mjs
