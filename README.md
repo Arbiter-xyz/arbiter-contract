@@ -533,3 +533,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-429 -->
 - #429: Make preview_resolve() round slash redistribution per loser like resolve()
+
+<!-- handsoff-issue-624 -->
+- #624: main does not parse: open_question() has a truncated duplicate header at lib.rs:1674-1689
