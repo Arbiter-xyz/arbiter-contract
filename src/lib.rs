@@ -4442,4 +4442,4 @@ mod test_rpc_chaos;
 #[cfg(test)]
 mod test_commit_reveal;
 #[cfg(test)]
-mod test_batch_samson_648;
+mod test_constructor;
