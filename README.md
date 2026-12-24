@@ -558,3 +558,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-628 -->
 - #628: finalize_resolve() and escalate_resolve() always fail: settle_asset() requires Pending
+
+<!-- handsoff-issue-629 -->
+- #629: resolve_by_consensus() slashes an unestablished lone dissenter, contrary to its docs
