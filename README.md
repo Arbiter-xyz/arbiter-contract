@@ -555,3 +555,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-350 -->
 - #350: No get_lending_authority() view function
+
+<!-- handsoff-issue-628 -->
+- #628: finalize_resolve() and escalate_resolve() always fail: settle_asset() requires Pending
