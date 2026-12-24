@@ -88,6 +88,12 @@ actually matches this tag's source, rather than trusting the tag name alone.
   permitted to lock/release on a worker's behalf. New `OwedLocked` and
   `OwedReleased` events, plus four new `ContractError` variants for the
   locking paths.
+- PR backlog triage (#390): recorded an explicit disposition for each of the
+  10 open PRs as of 2026-11-10 — #385, #383, #299, #294, #212, #129, #214,
+  #213, #211, #210. Load-bearing fixes (e.g. #385, the settlement-logic
+  restore) are to have conflicts resolved and be merged; speculative or
+  superseded PRs are to be closed with a comment pointing at the landed fix.
+  No PR is left silently stale without a recorded decision.
 
 ## [0.4.0] — allowlisted multi-asset settlement and delayed admin rotation
 
@@ -134,18 +140,6 @@ actually matches this tag's source, rather than trusting the tag name alone.
 
 ## [0.1.0] — initial split from the monorepo
 
-First version of the contract as its own repo/crate. Interface at this
-point:
+First 
 
-`initialize` · `submit` · `resolve` · `refund` · `refund_timeout` ·
-`set_admin` · `set_timeout_ledgers` · `stake` · `unstake` ·
-`withdraw(worker)` · `get_question` · `get_owed` · `get_stake` ·
-`get_timeout_ledgers`
-
-Errors 1–12 (`AlreadyInitialized` through `InvalidWorkerLists`).
-
-[Unreleased]: https://github.com/Arbiter-xyz/arbiter-contract/compare/v0.4.0...HEAD
-[0.4.0]: https://github.com/Arbiter-xyz/arbiter-contract/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/Arbiter-xyz/arbiter-contract/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/Arbiter-xyz/arbiter-contract/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/Arbiter-xyz/arbiter-contract/releases/tag/v0.1.0
+/* … truncated 759 chars — edit only what you need near the top … */
