@@ -558,3 +558,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-269 -->
 - #269: Review: index_remove() could panic on inconsistent index state
+
+<!-- handsoff-issue-272 -->
+- #272: Review: fee-vesting claim rounding across repeated claims untested
