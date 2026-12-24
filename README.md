@@ -555,3 +555,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-350 -->
 - #350: No get_lending_authority() view function
+
+<!-- handsoff-issue-269 -->
+- #269: Review: index_remove() could panic on inconsistent index state
