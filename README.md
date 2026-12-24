@@ -561,3 +561,6 @@ number; a PR that reg
 
 <!-- handsoff-issue-629 -->
 - #629: resolve_by_consensus() slashes an unestablished lone dissenter, contrary to its docs
+
+<!-- handsoff-issue-630 -->
+- #630: Unbounded warming_tranches let a loser push resolve() past mainnet write-byte limit
