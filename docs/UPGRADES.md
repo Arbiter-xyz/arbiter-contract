@@ -34,9 +34,10 @@ anything with every balance the contract holds. Without a delay, a stolen
 admin key could drain it in one transaction. The timelock turns that into
 a public, cancellable announcement with an exit window:
 
-- `UPGRADE_DELAY_LEDGERS = MAX_TIMEOUT_LEDGERS + 17_280` (8 days at 5 s),
-  and a compile-time assertion keeps it strictly longer than any question
-  timeout.
+- `UPGRADE_DELAY_LEDGERS = MAX_TIMEOUT_LEDGERS + MAX_DISPUTE_WINDOW_LEDGERS + DAY_LEDGERS`
+  (15 days at 5 s), and a compile-time assertion keeps it strictly longer
+  than the unbonding period, so a staker who starts unbonding the moment
+  an upgrade is proposed can still exit before the new code runs.
 - **Questions pending when the upgrade is proposed** reach their
   `refund_timeout()` deadline while the old code is still running, so any
   payer who doesn't trust the new code can take a full refund first.
@@ -51,18 +52,19 @@ a public, cancellable announcement with an exit window:
 - **Stake** is not immediately withdrawable: a worker must call
   `begin_unstake()` to start the unbonding period, then wait
   `max(MIN_UNBONDING_LEDGERS, MAX_TIMEOUT_LEDGERS + MAX_DISPUTE_WINDOW_LEDGERS)` = 241,920 ledgers
-  (14 days at 5 s) before `complete_unstake()` releases the funds. This is
-  longer than `UPGRADE_DELAY_LEDGERS` (138,240 ledgers / 8 days), so a staker
-  who begins unbonding after a proposal is announced cannot exit before the
-  upgrade executes. Plan ahead if you need to exit before an upgrade executes.
+  (14 days at 5 s) before `complete_unstake()` releases the funds. Because
+  `UPGRADE_DELAY_LEDGERS` is strictly longer than that unbonding period, a
+  staker who calls `begin_unstake()` as soon as an upgrade is proposed can
+  still complete the unstake before `executable_at`.
 
 So at the moment new code starts running, every question still pending
-has already had its refund deadline pass under the old code. Nobody's
-funds depend on trusting the upgrade. They only depend on noticing it,
-which is what the event and `get_pending_upgrade()` are for. The trade-off
-is that a fix takes 8 days to ship. In an emergency the admin can still
-stop the bleeding right away: `refund()` every pending question and stop
-routing new ones.
+has already had its refund deadline pass under the old code, and every
+staker who chose to exit has had time to unbond. Nobody's funds depend on
+trusting the upgrade. They only depend on noticing it, which is what the
+event and `get_pending_upgrade()` are for. The trade-off is that a fix
+takes 15 days to ship. In an emergency the admin can still stop the
+bleeding right away: `refund()` every pending question and stop routing
+new ones.
 
 ### Interrupted and failed upgrades
 
@@ -152,36 +154,6 @@ contract id.
 # 1. Build and pin the artifact you reviewed.
 git checkout <release-tag>
 stellar contract build
-shasum -a 256 target/wasm32v1-none/release/oracle_escrow.wasm   # == the wasm hash
+shasu
 
-# 2. Pre-flight: the full suite, WASM tests included, must be green.
-#    CI runs these steps automatically on every push; a green CI run on the
-#    release tag is the pre-flight gate (issue #501). To verify locally, run
-#    each step separately and stop on the first failure. Do not chain with
-#    `&&`: a broken `cargo test` compile must fail loudly, not be masked by
-#    an earlier step's exit code. The `--ignored` run is the WASM upgrade
-#    suite and only makes sense once the plain suite compiles and passes.
-scripts/build-wasm.sh
-cargo test
-cargo test -- --ignored
-
-# 3. Upload the code. This prints the wasm hash; it must match step 1.
-HASH=$(stellar contract upload --network testnet --source admin \
-  --wasm target/wasm32v1-none/release/oracle_escrow.wasm)
-
-# 4. Check the running version and that nothing is already scheduled.
-stellar contract invoke --network testnet --source admin --id "$CONTRACT" -- version
-stellar contract invoke --network testnet --source admin --id "$CONTRACT" -- get_pending_upgrade
-
-# 5. Propose. Note executable_at and announce it (hash, source tag, date).
-stellar contract invoke --network testnet --source admin --id "$CONTRACT" \
-  -- propose_upgrade --new_wasm_hash "$HASH"
-
-# 6. Wait out the timelock, then execute.
-stellar contract invoke --network testnet --source admin --id "$CONTRACT" -- execute_upgrade
-stellar contract invoke --network testnet --source admin --id "$CONTRACT" -- version   # == new CONTRACT_VERSION
-```
-
-If step 2 fails to compile, the gate is doing its job: the branch is not
-release-ready. Fix the compile errors before proceeding; do not skip the
-step or treat a red suite as advisory.
+/* … truncated 1742 chars — edit only what you need near the top … */

@@ -556,8 +556,11 @@ number; a PR that reg
 <!-- handsoff-issue-350 -->
 - #350: No get_lending_authority() view function
 
-<!-- handsoff-issue-269 -->
-- #269: Review: index_remove() could panic on inconsistent index state
+<!-- handsoff-issue-628 -->
+- #628: finalize_resolve() and escalate_resolve() always fail: settle_asset() requires Pending
 
-<!-- handsoff-issue-272 -->
-- #272: Review: fee-vesting claim rounding across repeated claims untested
+<!-- handsoff-issue-629 -->
+- #629: resolve_by_consensus() slashes an unestablished lone dissenter, contrary to its docs
+
+<!-- handsoff-issue-630 -->
+- #630: Unbounded warming_tranches let a loser push resolve() past mainnet write-byte limit
