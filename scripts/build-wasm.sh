@@ -21,7 +21,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Keep the target in lockstep with rust-toolchain.toml, ci.yml and release.yml.
 WASM_TARGET="wasm32v1-none"
-WASM_OUT="${ROOT_DIR}/target/${WASM_TARGET}/release/oracle_escrow.wasm"
+# Single source of truth for the built artifact filename. Cargo/`stellar contract
+# build` name the artifact after the package (`oracle-escrow` -> `oracle_escrow`).
+# ci.yml and release.yml reference this same filename; keep them in sync.
+WASM_NAME="oracle_escrow.wasm"
+WASM_OUT="${ROOT_DIR}/target/${WASM_TARGET}/release/${WASM_NAME}"
 BINDINGS_DIR="${ROOT_DIR}/bindings"
 
 # Languages we ship raw call/type bindings for. Each entry is a directory under
