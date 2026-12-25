@@ -7,6 +7,7 @@ contract. Placeholders match the real types in `src/lib.rs`:
 - `amount` is an `i128` in stroops; `2_500_000` is 0.25 USDC at 7 decimals
   (the `AMOUNT` constant used in `src/test.rs`)
 - `timeout_ledgers` is a `u32`; `100` matches `TIMEOUT_LEDGERS` in `src/test.rs`
+- `answer_hash` is a `BytesN<32>` (64 hex chars)
 - `Address` values are `G...`/`C...` strkeys
 
 Set these once per shell session:
@@ -25,6 +26,7 @@ PLATFORM=GPLATFORM...      # the platform fee recipient
 TOKEN=CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA
 W1=GWORKER1...
 W2=GWORKER2...
+ANSWER_HASH=0000000000000000000000000000000000000000000000000000000000000000
 ```
 
 Every command below uses `--source <identity>`; the identity name is the
@@ -59,7 +61,6 @@ stellar contract invoke --id $CONTRACT_ID --network $NETWORK --source payer -- \
 stellar contract invoke --id $CONTRACT_ID --network $NETWORK --source payer -- \
   deposit \
   --payer $PAYER \
-  --question_id 1 \
   --amount 2500000
 ```
 
@@ -69,7 +70,7 @@ stellar contract invoke --id $CONTRACT_ID --network $NETWORK --source payer -- \
 stellar contract invoke --id $CONTRACT_ID --network $NETWORK --source payer -- \
   withdraw_balance \
   --payer $PAYER \
-  --question_id 1
+  --amount 2500000
 ```
 
 ## `charge` — signer: **admin**
@@ -77,6 +78,7 @@ stellar contract invoke --id $CONTRACT_ID --network $NETWORK --source payer -- \
 ```sh
 stellar contract invoke --id $CONTRACT_ID --network $NETWORK --source admin -- \
   charge \
+  --payer $PAYER \
   --question_id 1 \
   --amount 2500000
 ```
@@ -88,7 +90,8 @@ stellar contract invoke --id $CONTRACT_ID --network $NETWORK --source admin -- \
   resolve \
   --question_id 1 \
   --workers '["GWORKER1...","GWORKER2..."]' \
-  --losers '[]'
+  --losing_workers '[]' \
+  --answer_hash $ANSWER_HASH
 ```
 
 ## `stake` — signer: **worker**
@@ -214,6 +217,14 @@ $ stellar contract invoke \
     --network testnet --source payer -- get_admin
 "GADMIN..."
 ```
+
+## Keeping this file in sync
+
+Every example above must match the parameter names and count of the
+corresponding `pub fn` in `src/lib.rs`. When you change a public entry point's
+signature, update the matching example here in the same PR. A quick manual
+check: for each `stellar contract invoke ... <fn>` block, the `--<flag>` names
+must equal the function's parameter names in `src/lib.rs`.
 
 ## Signer summary
 
