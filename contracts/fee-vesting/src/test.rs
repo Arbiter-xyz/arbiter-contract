@@ -511,3 +511,30 @@ fn rescue_vesting_token_surplus_only() {
     assert_eq!(tc.balance(&beneficiary), 1_000);
     assert_eq!(tc.balance(&contract_id), 0);
 }
+
+#[test]
+fn get_schedule_returns_full_schedule_and_tracks_claims_and_beneficiary() {
+    let env = Env::default();
+    let (contract_id, _admin, beneficiary, token) = setup_with_admin(&env, 100, 200, 400, 1_000);
+    let client = FeeVestingClient::new(&env, &contract_id);
+
+    let initial = client.get_schedule();
+    assert_eq!(initial.beneficiary, beneficiary);
+    assert_eq!(initial.token, token);
+    assert_eq!(initial.start, 100);
+    assert_eq!(initial.cliff, 200);
+    assert_eq!(initial.end, 400);
+    assert_eq!(initial.total, 1_000);
+    assert_eq!(initial.claimed, 0);
+
+    env.ledger().set_timestamp(250);
+    assert_eq!(client.claim_vested(), 500);
+
+    let new_beneficiary = Address::generate(&env);
+    client.set_beneficiary(&new_beneficiary);
+
+    let updated = client.get_schedule();
+    assert_eq!(updated.beneficiary, new_beneficiary);
+    assert_eq!(updated.claimed, 500);
+    assert_eq!(updated.total, 1_000);
+}

@@ -239,6 +239,20 @@ impl FeeVesting {
             .unwrap()
     }
 
+    /// Returns the full vesting schedule and claimed total in a single call.
+    pub fn get_schedule(env: Env) -> VestingSchedule {
+        let store = env.storage().instance();
+        VestingSchedule {
+            beneficiary: store.get(&DataKey::Beneficiary).unwrap(),
+            token: store.get(&DataKey::Token).unwrap(),
+            start: store.get(&DataKey::Start).unwrap(),
+            cliff: store.get(&DataKey::Cliff).unwrap(),
+            end: store.get(&DataKey::End).unwrap(),
+            total: store.get(&DataKey::Total).unwrap(),
+            claimed: store.get(&DataKey::Claimed).unwrap_or(0),
+        }
+    }
+
     /// Amount currently unlocked by the schedule but not yet claimed.
     pub fn claimable_amount(env: Env) -> i128 {
         let vested = Self::vested_amount(&env);
